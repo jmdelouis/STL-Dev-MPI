@@ -348,6 +348,9 @@ All tests run on both devices above with identical results.
 | `multirank`: synthetic nside 128, 1 / 2 / 3 ranks | statistics <= 1.6e-15, gradients <= 3e-16 |
 | `synthesis`: objective (loss and gradient, three consecutive maps, state reused) vs CPU, 1 / 2 / 3 ranks, nside 64, 128, 256 | loss <= 1.1e-13, gradient <= 2.1e-12 relative |
 | `synthesis`: WebSky kappa nside 64, 20 L-BFGS iterations (25 evaluations), `STL_RANKS` 1, 2, 3 | 25 / 25 loss values identical to STL-Dev at the printed precision, max relative difference 1.5e-12 to 1.8e-11 |
+| `lbfgs` (`stl-gpu --lib`): device L-BFGS vector operations vs `stl_core::lbfgs::Host` (lengths 0 to 3 x 65 536 + 11, around the reduction grid); a 196 613-variable ill-conditioned quadratic, 60 iterations (A100) | element-wise results identical to the bit, reductions <= 1e-14 relative and identical from call to call; 68 evaluations, losses <= 3.1e-14 from the host L-BFGS, runs identical to the bit |
+| `synthesis` `device_lbfgs_trajectory`: WebSky kappa nside 64, 20 iterations, L-BFGS on the device vs on the host on the same device objective, `STL_RANKS` 1 and 3 (A100) | 25 / 25 losses at STL-Dev's printed precision; <= 1.1e-11 relative from the host L-BFGS, iterates <= 1.4e-12; two device runs identical to the bit |
+| `stl-cli` `device_objective_matches_host_terms` with the map and gradient on the device (`loss_and_grad_device`) | identical to the bit to the host-map path, 1 and 3 ranks |
 | `STL_CHECK_GPU=1 tools/mpi_check.sh 2 3` on garoupe (one T4 per rank, `mpirun`) | every fixture with 1, 2, 3 ranks: within tolerance, <= 6.7e-16 from one rank |
 
 ## 4. Building and running
@@ -714,6 +717,41 @@ is the same (the engine's budget, hence its cache, is unchanged). The
 host terms' work, about 270 s per evaluation, becomes 3 s; the engine's
 sweeps (synthesis and kappa) take the rest of the 62 s. Setup (topology, target statistics,
 initial maps) takes 330 s in both, once per run.
+
+### 5.4 L-BFGS on the device (`--lbfgs`)
+
+hpc, one A100-SXM4-80GB (job 5296193, commit c5a400c), `STL_THREADS=8`:
+CosmoGrid kappa (`run_0000`, `z_s = 1`, the nside-2048 map averaged to
+nside 128 and 256), `stl-synth --gpu --L 4 --weights none --niter 400`,
+objective on the device (`--gpu-terms device`), history 10 and 50,
+`--lbfgs host` (the former path) and `device`. `host_lbfgs` is the run
+minus the evaluations; peak GB is the whole device.
+
+| nside | history | L-BFGS | evaluations | s | s / evaluation | `host_lbfgs` s | peak GB |
+|---|---|---|---|---|---|---|---|
+| 128 | 10 | host | 446 | 15.0 | 0.034 | 6.23 | 1.59 |
+| 128 | 10 | device | 483 | 11.0 | 0.023 | 0.33 | 1.62 |
+| 128 | 50 | host | 500 | 31.1 | 0.062 | 20.06 | 1.59 |
+| 128 | 50 | device | 493 | 9.9 | 0.020 | 1.21 | 1.72 |
+| 256 | 10 | host | 500 | 57.8 | 0.116 | 28.11 | 4.74 |
+| 256 | 10 | device | 501 | 32.7 | 0.065 | 0.42 | 4.88 |
+| 256 | 50 | host | 475 | 136.4 | 0.287 | 106.63 | 4.74 |
+| 256 | 50 | device | 501 | 34.1 | 0.068 | 1.30 | 5.38 |
+
+On the host L-BFGS took two thirds to four fifths of the run with a
+history of 50 (its two-loop recursion reads the 100 vectors of the
+history twice per iteration, by host threads spawned per operation); on
+the device it takes 1 to 4 %, and a history of 50 costs about what a
+history of 10 does: 4.0 times faster at nside 256, 3.1 times at nside
+128 (1.4 to 1.8 times with a history of 10). What is left is the
+objective's sweeps. The device peak grows by the reserved state (0.70
+GB at nside 256 with a history of 50). The host and device trajectories
+agree to 1e-9 over the first 36 to 68 evaluations, then drift apart as
+rounding differences grow along 400 iterations of a non-convex problem;
+the final losses are of the same order (2 to 5e-8). Two device runs give
+the same losses to the bit. For reference, the same host run at nside
+256 took 79.7 s (49.9 s of L-BFGS) in an earlier job: the host L-BFGS
+also depends on the load of the node's CPUs, the device one does not.
 
 ## 6. Limitations and next steps
 
