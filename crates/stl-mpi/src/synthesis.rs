@@ -359,6 +359,31 @@ pub fn run_lbfgs_preconditioned<C: Comm>(
     history
 }
 
+/// [`run_lbfgs_preconditioned`] without preconditioner on the vectors of
+/// `space` (`stl_gpu::lbfgs::DeviceSpace`: the variable, gradients and
+/// history on the device), `loss_and_grad` taking and returning vectors of
+/// `space`.  Returns the loss of every evaluation.
+pub fn run_lbfgs_in<C: Comm, S: stl_core::lbfgs::Space>(
+    comm: &C,
+    space: &S,
+    x: &mut S::V,
+    opts: &LbfgsOptions,
+    mut loss_and_grad: impl FnMut(&S::V) -> (f64, S::V),
+    mut report: impl FnMut(usize, f64, f64),
+) -> Vec<f64> {
+    let started = Instant::now();
+    let mut history = Vec::new();
+    let reduce = CommReduce(comm);
+    let mut f = |p: &S::V| {
+        let (loss, g) = loss_and_grad(p);
+        history.push(loss);
+        report(history.len() - 1, loss, started.elapsed().as_secs_f64());
+        (loss, g)
+    };
+    stl_core::lbfgs::minimize_in(space, x, opts, &reduce, &mut f, None);
+    history
+}
+
 /// Ensemble synthesis: `members` maps whose mean statistics match the
 /// target, `loss = sum_i w_i |(1/B) sum_m S_{m,i} - T_i|^2`, so that the
 /// ergodic scatter of the target goes into the scatter between the members.

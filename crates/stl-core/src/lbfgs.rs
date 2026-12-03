@@ -138,20 +138,17 @@ fn build(n: usize, f: impl Fn(usize) -> f64 + Sync) -> Vec<f64> {
     out
 }
 
+#[cfg(test)]
 fn dot(r: &dyn Reduce, a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len());
     let parts = chunked(a.len(), |lo, hi| a[lo..hi].iter().zip(&b[lo..hi]).map(|(x, y)| x * y).sum::<f64>());
     r.sum(parts.into_iter().sum())
 }
 
+#[cfg(test)]
 fn abs_max(r: &dyn Reduce, a: &[f64]) -> f64 {
     let parts = chunked(a.len(), |lo, hi| a[lo..hi].iter().fold(0f64, |m, v| m.max(v.abs())));
     r.max(parts.into_iter().fold(0f64, f64::max))
-}
-
-fn abs_sum(r: &dyn Reduce, a: &[f64]) -> f64 {
-    let parts = chunked(a.len(), |lo, hi| a[lo..hi].iter().map(|v| v.abs()).sum::<f64>());
-    r.sum(parts.into_iter().sum())
 }
 
 /// `p += alpha * u` (torch `add_(u, alpha=alpha)`, fused).
@@ -215,66 +212,156 @@ fn py_max(a: f64, b: f64) -> f64 {
 /// Objective: loss (identical on every process) and local gradient slice.
 pub type Objective<'f> = dyn FnMut(&[f64]) -> (f64, Vec<f64>) + 'f;
 
+/// Where the vectors of L-BFGS live and how they are combined: the host
+/// ([`Host`], `Vec<f64>`) or a device (`stl_gpu::lbfgs::DeviceSpace`).  The
+/// reductions return this process's part; [`minimize_in`] reduces them over
+/// the processes with its [`Reduce`].  Element-wise operations must give the
+/// host's values to the bit (`p += alpha u` and the line points as fused
+/// multiply-adds); the local sums may add in another fixed order.
+pub trait Space {
+    /// A vector (this process's slice).
+    type V;
+    /// Local `sum_i a_i b_i`.
+    fn dot(&self, a: &Self::V, b: &Self::V) -> f64;
+    /// Local `max_i |a_i|` (0 for an empty slice).
+    fn abs_max(&self, a: &Self::V) -> f64;
+    /// Local `sum_i |a_i|`.
+    fn abs_sum(&self, a: &Self::V) -> f64;
+    /// `p += alpha u` (fused).
+    fn axpy(&self, p: &mut Self::V, alpha: f64, u: &Self::V);
+    /// A new vector `a s`.
+    fn scale(&self, a: &Self::V, s: f64) -> Self::V;
+    /// A new vector `a - b`.
+    fn sub(&self, a: &Self::V, b: &Self::V) -> Self::V;
+    /// A new vector `x + t d` (fused `d t + x`).
+    fn line(&self, x: &Self::V, t: f64, d: &Self::V) -> Self::V;
+    /// `out = x + t d` (fused), in place.
+    fn line_into(&self, out: &mut Self::V, x: &Self::V, t: f64, d: &Self::V);
+    /// A copy of `a`.
+    fn copy(&self, a: &Self::V) -> Self::V;
+}
+
+/// The host's vectors, operated on by the host threads in chunks (see the
+/// module documentation): the reference of every other [`Space`].
+pub struct Host;
+
+impl Space for Host {
+    type V = Vec<f64>;
+    fn dot(&self, a: &Vec<f64>, b: &Vec<f64>) -> f64 {
+        assert_eq!(a.len(), b.len());
+        chunked(a.len(), |lo, hi| a[lo..hi].iter().zip(&b[lo..hi]).map(|(x, y)| x * y).sum::<f64>()).into_iter().sum()
+    }
+    fn abs_max(&self, a: &Vec<f64>) -> f64 {
+        chunked(a.len(), |lo, hi| a[lo..hi].iter().fold(0f64, |m, v| m.max(v.abs()))).into_iter().fold(0f64, f64::max)
+    }
+    fn abs_sum(&self, a: &Vec<f64>) -> f64 {
+        chunked(a.len(), |lo, hi| a[lo..hi].iter().map(|v| v.abs()).sum::<f64>()).into_iter().sum()
+    }
+    fn axpy(&self, p: &mut Vec<f64>, alpha: f64, u: &Vec<f64>) {
+        axpy(p, alpha, u)
+    }
+    fn scale(&self, a: &Vec<f64>, s: f64) -> Vec<f64> {
+        build(a.len(), |i| a[i] * s)
+    }
+    fn sub(&self, a: &Vec<f64>, b: &Vec<f64>) -> Vec<f64> {
+        assert_eq!(a.len(), b.len());
+        build(a.len(), |i| a[i] - b[i])
+    }
+    fn line(&self, x: &Vec<f64>, t: f64, d: &Vec<f64>) -> Vec<f64> {
+        build(x.len(), |i| d[i].mul_add(t, x[i]))
+    }
+    fn line_into(&self, out: &mut Vec<f64>, x: &Vec<f64>, t: f64, d: &Vec<f64>) {
+        fill(out, |i| d[i].mul_add(t, x[i]))
+    }
+    fn copy(&self, a: &Vec<f64>) -> Vec<f64> {
+        copy(a)
+    }
+}
+
+/// The initial inverse Hessian of [`minimize_in`] on the vectors of a
+/// [`Space`] (see [`Preconditioner`], its host form).
+pub trait SpacePreconditioner<S: Space> {
+    /// `P g`.
+    fn apply(&self, space: &S, g: &S::V) -> S::V;
+    /// A new pair `(s, y)` was accepted.
+    fn update(&mut self, space: &S, r: &dyn Reduce, s: &S::V, y: &S::V);
+    /// `H0 = h P` (true) or `H0 = P`.
+    fn scaled(&self) -> bool;
+}
+
+/// A host [`Preconditioner`] as a [`SpacePreconditioner`] of [`Host`].
+struct HostPreconditioner<'p>(&'p mut dyn Preconditioner);
+
+impl SpacePreconditioner<Host> for HostPreconditioner<'_> {
+    fn apply(&self, _: &Host, g: &Vec<f64>) -> Vec<f64> {
+        self.0.apply(g)
+    }
+    fn update(&mut self, _: &Host, r: &dyn Reduce, s: &Vec<f64>, y: &Vec<f64>) {
+        self.0.update(r, s, y)
+    }
+    fn scaled(&self) -> bool {
+        self.0.scaled()
+    }
+}
+
+/// Objective on the vectors of a [`Space`]: loss (identical on every
+/// process) and local gradient.
+pub type SpaceObjective<'f, V> = dyn FnMut(&V) -> (f64, V) + 'f;
+
 /// Objective along the line: `phi(t) = f(x + t d)` and its gradient.
-struct Line<'a, 'f> {
-    x: &'a [f64],
-    d: &'a [f64],
-    f: &'a mut Objective<'f>,
+struct Line<'a, 'f, S: Space> {
+    space: &'a S,
+    x: &'a S::V,
+    d: &'a S::V,
+    f: &'a mut SpaceObjective<'f, S::V>,
     evals: usize,
 }
 
-impl Line<'_, '_> {
-    fn eval(&mut self, t: f64) -> (f64, Vec<f64>) {
-        let (x, d) = (self.x, self.d);
-        let p = build(x.len(), |i| d[i].mul_add(t, x[i]));
+impl<S: Space> Line<'_, '_, S> {
+    fn eval(&mut self, t: f64) -> (f64, S::V) {
+        let p = self.space.line(self.x, t, self.d);
         self.evals += 1;
         (self.f)(&p)
     }
 }
 
 /// `_strong_wolfe` of torch (lswolfe.lua) with its default `c1 = 1e-4`,
-/// `c2 = 0.9`, `tolerance_change = 1e-9`.  Returns `(f, g, t, evaluations)`.
+/// `c2 = 0.9`, `tolerance_change = 1e-9`.  Returns `(f, g, t)`.
 #[allow(clippy::too_many_arguments)]
-fn strong_wolfe(
-    r: &dyn Reduce,
-    line: &mut Line,
-    mut t: f64,
-    f: f64,
-    g: &[f64],
-    gtd: f64,
-    max_ls: usize,
-) -> (f64, Vec<f64>, f64) {
+fn strong_wolfe<S: Space>(r: &dyn Reduce, line: &mut Line<S>, mut t: f64, f: f64, g: &S::V, gtd: f64, max_ls: usize) -> (f64, S::V, f64) {
+    let sp = line.space;
+    let dot = |a: &S::V, b: &S::V| r.sum(sp.dot(a, b));
     let (c1, c2, tolerance_change) = (1e-4, 0.9, 1e-9);
-    let d_norm = abs_max(r, line.d);
+    let d_norm = r.max(sp.abs_max(line.d));
     let (mut f_new, mut g_new) = line.eval(t);
-    let mut gtd_new = dot(r, &g_new, line.d);
+    let mut gtd_new = dot(&g_new, line.d);
 
-    let (mut t_prev, mut f_prev, mut g_prev, mut gtd_prev) = (0.0, f, copy(g), gtd);
+    let (mut t_prev, mut f_prev, mut g_prev, mut gtd_prev) = (0.0, f, sp.copy(g), gtd);
     let mut done = false;
     let mut ls_iter = 0;
     let mut bracket: Vec<f64> = Vec::new();
     let mut bracket_f: Vec<f64> = Vec::new();
-    let mut bracket_g: Vec<Vec<f64>> = Vec::new();
+    let mut bracket_g: Vec<S::V> = Vec::new();
     let mut bracket_gtd: Vec<f64> = Vec::new();
     while ls_iter < max_ls {
         if f_new > (f + c1 * t * gtd) || (ls_iter > 1 && f_new >= f_prev) {
             bracket = vec![t_prev, t];
             bracket_f = vec![f_prev, f_new];
-            bracket_g = vec![copy(&g_prev), copy(&g_new)];
+            bracket_g = vec![sp.copy(&g_prev), sp.copy(&g_new)];
             bracket_gtd = vec![gtd_prev, gtd_new];
             break;
         }
         if gtd_new.abs() <= -c2 * gtd {
             bracket = vec![t];
             bracket_f = vec![f_new];
-            bracket_g = vec![copy(&g_new)];
+            bracket_g = vec![sp.copy(&g_new)];
             done = true;
             break;
         }
         if gtd_new >= 0.0 {
             bracket = vec![t_prev, t];
             bracket_f = vec![f_prev, f_new];
-            bracket_g = vec![copy(&g_prev), copy(&g_new)];
+            bracket_g = vec![sp.copy(&g_prev), sp.copy(&g_new)];
             bracket_gtd = vec![gtd_prev, gtd_new];
             break;
         }
@@ -284,17 +371,21 @@ fn strong_wolfe(
         t = cubic_interpolate(t_prev, f_prev, gtd_prev, t, f_new, gtd_new, Some((min_step, max_step)));
         t_prev = tmp;
         f_prev = f_new;
-        g_prev = copy(&g_new);
+        // g_prev = g_new; the next evaluation replaces g_new (torch clones).
+        (f_new, g_prev) = {
+            let (f_next, g_next) = line.eval(t);
+            (f_next, std::mem::replace(&mut g_new, g_next))
+        };
         gtd_prev = gtd_new;
-        (f_new, g_new) = line.eval(t);
-        gtd_new = dot(r, &g_new, line.d);
+        gtd_new = dot(&g_new, line.d);
         ls_iter += 1;
     }
     if ls_iter == max_ls {
         bracket = vec![0.0, t];
         bracket_f = vec![f, f_new];
-        bracket_g = vec![copy(g), copy(&g_new)];
+        bracket_g = vec![sp.copy(g), sp.copy(&g_new)];
     }
+    drop(g_prev);
 
     // Zoom phase.
     let mut insuf_progress = false;
@@ -317,12 +408,12 @@ fn strong_wolfe(
             insuf_progress = false;
         }
         (f_new, g_new) = line.eval(t);
-        gtd_new = dot(r, &g_new, line.d);
+        gtd_new = dot(&g_new, line.d);
         ls_iter += 1;
         if f_new > (f + c1 * t * gtd) || f_new >= bracket_f[low] {
             bracket[high] = t;
             bracket_f[high] = f_new;
-            bracket_g[high] = copy(&g_new);
+            bracket_g[high] = sp.copy(&g_new);
             bracket_gtd[high] = gtd_new;
             (low, high) = if bracket_f[0] <= bracket_f[1] { (0, 1) } else { (1, 0) };
         } else {
@@ -331,17 +422,17 @@ fn strong_wolfe(
             } else if gtd_new * (bracket[high] - bracket[low]) >= 0.0 {
                 bracket[high] = bracket[low];
                 bracket_f[high] = bracket_f[low];
-                bracket_g[high] = copy(&bracket_g[low]);
+                bracket_g[high] = sp.copy(&bracket_g[low]);
                 bracket_gtd[high] = bracket_gtd[low];
             }
             bracket[low] = t;
             bracket_f[low] = f_new;
-            bracket_g[low] = copy(&g_new);
+            bracket_g[low] = sp.copy(&g_new);
             bracket_gtd[low] = gtd_new;
         }
     }
     let low = low.min(bracket.len() - 1);
-    (bracket_f[low], std::mem::take(&mut bracket_g[low]), bracket[low])
+    (bracket_f[low], bracket_g.swap_remove(low), bracket[low])
 }
 
 /// One `LBFGS.step(closure)` on the local slice `x` (updated in place):
@@ -358,103 +449,134 @@ pub fn minimize_preconditioned(
     opts: &LbfgsOptions,
     r: &dyn Reduce,
     f: &mut Objective,
-    mut precond: Option<&mut dyn Preconditioner>,
+    precond: Option<&mut dyn Preconditioner>,
 ) -> usize {
+    let mut v = copy(x);
+    let mut g = |p: &Vec<f64>| f(p);
+    let mut hp = precond.map(HostPreconditioner);
+    let n = minimize_in(&Host, &mut v, opts, r, &mut g, hp.as_mut().map(|p| p as &mut dyn SpacePreconditioner<Host>));
+    fill(x, |i| v[i]);
+    n
+}
+
+/// Vectors of `len` values that [`minimize_in`] holds at most at once with
+/// a history of `history_size` pairs: the pairs, the variable and its start
+/// on the line, the direction, the gradient and its previous value, the
+/// line point and the line search's gradients (with the objective's own
+/// gradient), and a margin.
+pub fn live_vectors(history_size: usize) -> usize {
+    2 * history_size + 12
+}
+
+/// [`minimize_preconditioned`] on the vectors of `space`: the same
+/// decisions and element-wise values; the local sums in the order of
+/// `space`.
+pub fn minimize_in<S: Space>(
+    space: &S,
+    x: &mut S::V,
+    opts: &LbfgsOptions,
+    r: &dyn Reduce,
+    f: &mut SpaceObjective<S::V>,
+    mut precond: Option<&mut dyn SpacePreconditioner<S>>,
+) -> usize {
+    let sp = space;
+    let dot = |a: &S::V, b: &S::V| r.sum(sp.dot(a, b));
     let max_eval = opts.max_eval.unwrap_or(opts.max_iter * 5 / 4);
     let (mut loss, mut flat_grad) = f(x);
     let mut current_evals = 1;
-    if abs_max(r, &flat_grad) <= opts.tolerance_grad {
+    if r.max(sp.abs_max(&flat_grad)) <= opts.tolerance_grad {
         return current_evals;
     }
-    let mut d: Vec<f64> = Vec::new();
+    let mut d: Option<S::V> = None;
     let mut t = 0.0;
-    let mut old_dirs: Vec<Vec<f64>> = Vec::new();
-    let mut old_stps: Vec<Vec<f64>> = Vec::new();
-    let mut ro: Vec<f64> = Vec::new();
+    let mut old_dirs: std::collections::VecDeque<S::V> = Default::default();
+    let mut old_stps: std::collections::VecDeque<S::V> = Default::default();
+    let mut ro: std::collections::VecDeque<f64> = Default::default();
     let mut h_diag = 1.0;
-    let mut prev_flat_grad: Vec<f64> = Vec::new();
+    let mut prev_flat_grad: Option<S::V> = None;
     let mut al = vec![0.0; opts.history_size];
     let mut n_iter = 0;
     while n_iter < opts.max_iter {
         n_iter += 1;
-        if n_iter == 1 {
-            d = match &precond {
-                None => build(flat_grad.len(), |i| -flat_grad[i]),
-                Some(p) => {
-                    let pg = p.apply(&flat_grad);
-                    build(pg.len(), |i| -pg[i])
-                }
-            };
+        let dir = if n_iter == 1 {
+            match &precond {
+                None => sp.scale(&flat_grad, -1.0),
+                Some(p) => sp.scale(&p.apply(sp, &flat_grad), -1.0),
+            }
         } else {
-            let y = build(flat_grad.len(), |i| flat_grad[i] - prev_flat_grad[i]);
-            let s = build(d.len(), |i| d[i] * t);
-            let ys = dot(r, &y, &s);
+            let y = sp.sub(&flat_grad, prev_flat_grad.as_ref().unwrap());
+            let s = sp.scale(d.as_ref().unwrap(), t);
+            let ys = dot(&y, &s);
             if ys > 1e-10 {
                 if old_dirs.len() == opts.history_size {
-                    old_dirs.remove(0);
-                    old_stps.remove(0);
-                    ro.remove(0);
+                    old_dirs.pop_front();
+                    old_stps.pop_front();
+                    ro.pop_front();
                 }
                 h_diag = match precond.as_deref_mut() {
-                    None => ys / dot(r, &y, &y),
+                    None => ys / dot(&y, &y),
                     Some(p) => {
-                        p.update(r, &s, &y);
+                        p.update(sp, r, &s, &y);
                         if p.scaled() {
-                            ys / dot(r, &y, &p.apply(&y))
+                            ys / dot(&y, &p.apply(sp, &y))
                         } else {
                             1.0
                         }
                     }
                 };
-                old_dirs.push(y);
-                old_stps.push(s);
-                ro.push(1.0 / ys);
+                old_dirs.push_back(y);
+                old_stps.push_back(s);
+                ro.push_back(1.0 / ys);
             }
+            d = None;
             let num_old = old_dirs.len();
-            let mut q = build(flat_grad.len(), |i| -flat_grad[i]);
+            let mut q = sp.scale(&flat_grad, -1.0);
             for i in (0..num_old).rev() {
-                al[i] = dot(r, &old_stps[i], &q) * ro[i];
-                axpy(&mut q, -al[i], &old_dirs[i]);
+                al[i] = dot(&old_stps[i], &q) * ro[i];
+                sp.axpy(&mut q, -al[i], &old_dirs[i]);
             }
-            d = match &precond {
-                None => build(q.len(), |i| q[i] * h_diag),
-                Some(p) => {
-                    let pq = p.apply(&q);
-                    build(pq.len(), |i| pq[i] * h_diag)
-                }
+            let mut dn = match &precond {
+                None => sp.scale(&q, h_diag),
+                Some(p) => sp.scale(&p.apply(sp, &q), h_diag),
             };
+            drop(q);
             for i in 0..num_old {
-                let be_i = dot(r, &old_dirs[i], &d) * ro[i];
-                axpy(&mut d, al[i] - be_i, &old_stps[i]);
+                let be_i = dot(&old_dirs[i], &dn) * ro[i];
+                sp.axpy(&mut dn, al[i] - be_i, &old_stps[i]);
             }
-        }
-        prev_flat_grad = copy(&flat_grad);
+            dn
+        };
+        let d = d.insert(dir);
+        // The gradient of this point is kept as the previous one: the line
+        // search returns a new gradient (torch clones it).
         let prev_loss = loss;
 
         t = if n_iter == 1 {
-            let first = if precond.is_some() { abs_sum(r, &d) } else { abs_sum(r, &flat_grad) };
+            let first = r.sum(if precond.is_some() { sp.abs_sum(d) } else { sp.abs_sum(&flat_grad) });
             py_min(1.0, 1.0 / first) * opts.lr
         } else {
             opts.lr
         };
-        let gtd = dot(r, &flat_grad, &d);
+        let gtd = dot(&flat_grad, d);
         if gtd > -opts.tolerance_change {
             break;
         }
-        let x_init = copy(x);
-        let mut line = Line { x: &x_init, d: &d, f, evals: 0 };
+        let x_init = sp.copy(x);
+        let mut line = Line { space: sp, x: &x_init, d, f, evals: 0 };
         let (l, g, step) = strong_wolfe(r, &mut line, t, loss, &flat_grad, gtd, max_eval - current_evals);
         let ls_func_evals = line.evals;
-        (loss, flat_grad, t) = (l, g, step);
-        fill(x, |i| d[i].mul_add(t, x_init[i]));
-        let opt_cond = abs_max(r, &flat_grad) <= opts.tolerance_grad;
+        prev_flat_grad = Some(std::mem::replace(&mut flat_grad, g));
+        (loss, t) = (l, step);
+        sp.line_into(x, &x_init, t, d);
+        drop(x_init);
+        let opt_cond = r.max(sp.abs_max(&flat_grad)) <= opts.tolerance_grad;
         current_evals += ls_func_evals;
 
         if n_iter == opts.max_iter || current_evals >= max_eval || opt_cond {
             break;
         }
-        let step = chunked(d.len(), |lo, hi| d[lo..hi].iter().fold(0f64, |m, v| m.max((v * t).abs())));
-        if r.max(step.into_iter().fold(0f64, f64::max)) <= opts.tolerance_change {
+        // max |d_i t| = fl(max |d_i| |t|): rounding is monotone and symmetric.
+        if r.max(sp.abs_max(d)) * t.abs() <= opts.tolerance_change {
             break;
         }
         if (loss - prev_loss).abs() < opts.tolerance_change {

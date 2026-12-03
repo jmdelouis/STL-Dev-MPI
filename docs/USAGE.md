@@ -279,6 +279,7 @@ mpirun -np 192 --map-by core --bind-to core stl-synth --target T_gauss_up.npy --
 | `--marginal-tail K` | 100 | ranks at each end of that term |
 | `--niter N` | 50 | L-BFGS iterations (strong Wolfe line search, as `torch.optim.LBFGS`) |
 | `--history-size N` | 10 | L-BFGS history |
+| `--lbfgs W` | `auto` | where L-BFGS keeps its vectors (variable, gradients, history, direction): `device` (with `--gpu`: no map crosses between host and device in an iteration), `host`, or `auto` (device with `--gpu` when its `2 history + 12` maps take at most a quarter of the free device memory and no `--precondition` is given; docs/gpu.md §2.6c) |
 | `--precondition P` | `none` | initial inverse Hessian of L-BFGS on the Haar bands of the map: `bands:G` (factors `4^(G j)`), `power` (target's band energies) or `auto` (per-band curvature); none of them beats `none` from white noise (docs/geometry_cache_preconditioner.md) |
 | `--block-pixels N` | 16384 | block size per level: smaller blocks need less memory and run a little slower |
 | `--conv-chunk N` | whole block | convolution geometry rebuilt by sub-blocks of N rows (least memory, slowest) |

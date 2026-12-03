@@ -209,11 +209,58 @@ member's slice on the device and merges the ranks' orders on the host
 every phase (the phase timers then count launches only): measured gains
 are below 1.5 % (§5.3), so it stays on.
 
-L-BFGS (`stl_core::lbfgs`) runs its vector operations (dot products,
-axpy, the line points, copies) on the host threads by chunks of 65 536
-elements; a dot product adds its chunks' sums in chunk order, independent
-of the number of threads (`STL_THREADS`, else the available CPUs), and a
-slice of one chunk is summed sequentially as before.
+L-BFGS on the host (`stl_core::lbfgs`, `--lbfgs host`) runs its vector
+operations (dot products, axpy, the line points, copies) on the host
+threads by chunks of 65 536 elements; a dot product adds its chunks' sums
+in chunk order, independent of the number of threads (`STL_THREADS`, else
+the available CPUs), and a slice of one chunk is summed sequentially as
+before.
+
+### 2.6c L-BFGS on the device (`--lbfgs`)
+
+With `--gpu`, L-BFGS keeps its vectors on the device by default
+(`--lbfgs auto`): the variable, the gradients, the `(s, y)` history, the
+direction and the points and gradients of the line search are device
+buffers of the rank's owned slice (`stl_gpu::lbfgs::DeviceSpace`), and
+the objective takes the map and returns its gradient on the device
+(`DeviceObjective::loss_and_grad_device`). An iteration moves no map
+between host and device; only the scalars of its reductions come back
+(one small transfer per dot product, about 2 m + 10 per iteration with a
+history of m pairs).
+
+- **One algorithm.** `stl_core::lbfgs::minimize_in` is the torch port of
+  `minimize_preconditioned` written once over a `Space` (where the
+  vectors live and how they combine); the host (`Host`, the reference)
+  and the device implement it. Every decision (line search, history,
+  stopping tests) is taken on the host from reduced scalars, identical
+  on every rank.
+- **Kernels** (`lbfgs.cu`, NVRTC with `--fmad=false`): `p += alpha u` and
+  the line points `x + t d` as `fma`, products and differences unfused,
+  so every element-wise result equals the host's to the bit. A reduction
+  (dot product, sum and maximum of absolute values) runs on a fixed grid
+  of 1024 blocks of 256 threads (grid-stride sums, then a tree in shared
+  memory); the host adds the 1024 partials in block order. The result
+  depends on the slice's length only: runs are deterministic, and differ
+  from the host's chunked sums in the last bits. Under MPI the partial
+  sums of the ranks are reduced by the communicator as on the host.
+- **Objectives on the host** (`--gpu-terms host`, `--minkowski-weight`,
+  `--freeze-nside`) still run L-BFGS on the device: the map goes down and
+  the gradient up at every evaluation (counted in the evaluations).
+- **Memory.** The state is at most `2 m + 12` vectors of the rank's slice
+  (`stl_core::lbfgs::live_vectors`; the members' maps `B x` owned cells,
+  8 bytes each): 0.5 GB at nside 256 with m = 50, 3.2 GB at nside 1024 with
+  m = 10, 12.9 GB at nside 2048 with m = 10. It is reserved before the
+  engine sizes its field store, blocks and geometry cache from the free
+  memory (`GpuOptions::reserve_bytes`, `gpu.lbfgs_reserved_bytes` in the
+  report). `auto` puts L-BFGS on the device when that state takes at most
+  a quarter of the free device memory and no `--precondition` is given
+  (the band preconditioners are host operators); every rank or none.
+  `--lbfgs device` forces it, `--lbfgs host` keeps the host path. The
+  report's `lbfgs` block says where it ran.
+- **Timers.** `host_evaluations` is the objective with its device sweeps
+  (the device objective synchronises before returning, so its kernels are
+  not charged to L-BFGS); `host_lbfgs` is the rest of the run, now the
+  device's vector kernels and the reductions' round trips.
 
 ### 2.7 Memory per rank
 
@@ -324,6 +371,7 @@ Options: `--gpu-block-rows N` (owned cells per device block),
 fields kept between the sweeps or recomputed per block, default
 `STL_GPU_FIELDS` else `auto`, §2.7), `--gpu-terms device|host` (the
 objective's terms on the device, the default, or on the host, §2.6b),
+`--lbfgs auto|device|host` (where L-BFGS keeps its vectors, §2.6c),
 `--gpu-cache auto|full|transposition|none`, `STL_GPU_CACHE_MB` (cache
 budget), `--geometry-cache auto|device|host|off`, `STL_HOST_CACHE_MB`, `STL_GPU_THREADS` (host threads of the setup per rank),
 `STL_GPU_DEVICE`, `STL_GPU_SYNC=1` (synchronise after every kernel, to
@@ -688,10 +736,11 @@ initial maps) takes 330 s in both, once per run.
   reverse sweep has passed level `n` would lower the reverse peak too.
 - **Host work.** At nside 2048 the A100 was busy 11 to 16 % of the time
   with the objective's terms on the host (§5.2, §5.3); they now run on the
-  device and it is busy 91 % of the time (§5.3). L-BFGS stays on the host (its history, 2 x 10 x 4 GB at
-  nside 2048 x 10, does not fit next to the fields): its two-loop
-  recursion reads the history twice per iteration on the host threads.
-  The engine's own host work (contribution lists of the coefficient
+  device and it is busy 91 % of the time (§5.3). L-BFGS runs on the
+  device when its state fits (§2.6c, §5.4); at nside 2048 x 10 its
+  history (2 x 10 x 4 GB) does not fit next to the fields and it stays on
+  the host threads (`auto`), where its two-loop recursion reads the
+  history twice per iteration. The engine's own host work (contribution lists of the coefficient
   cotangents per block, partial sums brought back per block) and its
   synchronisation at the end of every phase are the next.
 - **Exchanges** copy whole level fields between device and host (MPI is

@@ -113,6 +113,11 @@ stl-synth --target MAP [options]
   --freeze-nside M      hold the means of the map over the pixels of nside M at those of the
                         initial map: only the scales finer than M move (coarse-to-fine steps)
   --history-size N      L-BFGS history (default 10)
+  --lbfgs W             where L-BFGS keeps its vectors (variable, gradients, history, direction) and
+                        combines them: 'device' (with --gpu: no map crosses between host and device
+                        in an iteration, docs/gpu.md), 'host', or 'auto' (default: device with --gpu
+                        when the state, (2 history + 12) maps of the rank, takes at most a quarter
+                        of the free device memory, without --precondition; else host)
   --precondition P      initial inverse Hessian of L-BFGS, h sum_j alpha_j B_j over the bands B_j of
                         the map (details of the groups of 4^j NESTED pixels, j < J, and their means
                         at level J; symmetric positive definite, the map stays the variable):
@@ -275,6 +280,8 @@ pub struct Args {
     pub history_size: usize,
     /// `--precondition` (`None`: none).
     pub precondition: Option<String>,
+    /// `--lbfgs`: where L-BFGS runs (`auto`, `host` or `device`).
+    pub lbfgs: String,
     /// `--out`: prefix of the output files (`None`:
     /// `synthesis_rust_nside<N>`).
     pub out: Option<String>,
@@ -345,6 +352,7 @@ impl Args {
             niter: 50,
             history_size: 10,
             precondition: None,
+            lbfgs: "auto".into(),
             out: None,
             ranks: 1,
             quiet: false,
@@ -493,6 +501,12 @@ impl Args {
                         _ => return Err("--gpu-fields is 'auto', 'keep' or 'recompute'".into()),
                     }
                 }
+                "--lbfgs" => {
+                    a.lbfgs = match it.next().map(String::as_str) {
+                        Some(v @ ("auto" | "host" | "device")) => v.to_string(),
+                        _ => return Err("--lbfgs is 'auto', 'host' or 'device'".into()),
+                    }
+                }
                 "--gpu-terms" => {
                     a.gpu_terms_host = match it.next().map(String::as_str) {
                         Some("device") => false,
@@ -512,6 +526,9 @@ impl Args {
         }
         if a.gpu && !cfg!(feature = "gpu") {
             return Err("--gpu: built without the feature gpu".into());
+        }
+        if a.lbfgs == "device" && (!a.gpu || a.precondition.is_some()) {
+            return Err("--lbfgs device: needs --gpu, without --precondition".into());
         }
         if a.gpu && !a.gpu_terms_host && a.marginal_tail_weight > 0.0 {
             return Err("--marginal-tail-weight: not on the device yet, add --gpu-terms host".into());
@@ -557,6 +574,52 @@ pub fn proc_memory(key: &str) -> i64 {
                 .and_then(|v| v.parse::<i64>().ok())
         })
         .map_or(0, |kb| kb * 1024)
+}
+
+/// The device of L-BFGS on the device (none without the feature gpu).
+#[cfg(feature = "gpu")]
+type LbfgsDevice = std::sync::Arc<stl_gpu::Gpu>;
+#[cfg(not(feature = "gpu"))]
+type LbfgsDevice = std::convert::Infallible;
+
+/// L-BFGS of the host objective `f` on the owned slice `x`: on the host, or
+/// with `device` its vectors on the device (`x` down and the gradient up at
+/// every evaluation, timed as evaluations).  Returns the loss history.
+#[allow(clippy::too_many_arguments)]
+fn minimise<C: Comm>(
+    comm: &C,
+    x: &mut Vec<f64>,
+    opts: &LbfgsOptions,
+    precond: Option<&mut dyn Preconditioner>,
+    device: Option<&LbfgsDevice>,
+    #[allow(unused_mut)] mut f: impl FnMut(&[f64]) -> (f64, Vec<f64>),
+    print: impl FnMut(usize, f64, f64),
+    tick: &dyn Fn(&'static str, Instant),
+) -> Vec<f64> {
+    #[cfg(feature = "gpu")]
+    if let Some(gpu) = device {
+        let space = stl_gpu::lbfgs::DeviceSpace::new(gpu.clone());
+        let mut xd = gpu.upload(x);
+        let g = |p: &stl_gpu::CudaSlice<f64>| {
+            let t = Instant::now();
+            let host = gpu.download(p);
+            tick("device_transfers", t);
+            tick("host_evaluations", t);
+            let (loss, grad) = f(&host);
+            let t = Instant::now();
+            let out = gpu.upload(&grad);
+            gpu.sync();
+            tick("device_transfers", t);
+            tick("host_evaluations", t);
+            (loss, out)
+        };
+        let history = stl_mpi::synthesis::run_lbfgs_in(comm, &space, &mut xd, opts, g, print);
+        *x = gpu.download(&xd);
+        return history;
+    }
+    #[cfg(not(feature = "gpu"))]
+    let _ = (device, tick);
+    run_lbfgs_preconditioned(comm, x, opts, precond, f, print)
 }
 
 /// The whole command on the rank of `comm`; returns the JSON report on
@@ -618,17 +681,25 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
     let device_terms = args.gpu
         && !args.gpu_terms_host
         && device_terms::applies(args.minkowski_weight > 0.0, args.freeze_nside.is_some());
+    let (s, e) = probe.owned();
+    let (s, e) = (s as usize, e as usize);
+    // L-BFGS on the device (--lbfgs): its state is reserved before the
+    // engine sizes its blocks and cache from the free memory.
+    let lbfgs_state_bytes = stl_core::lbfgs::live_vectors(args.history_size) * local_members * (e - s) * 8;
+    #[allow(unused_mut)]
+    let mut lbfgs_device = args.gpu && args.niter > 0 && args.precondition.is_none() && args.lbfgs != "host";
     #[cfg(feature = "gpu")]
     let device = if args.gpu {
-        let (ev, info) = gpu::evaluator(args, &geo, &cfg, &plan, &probe.part, comm.rank(), local_members)?;
+        let want = lbfgs_device.then_some((lbfgs_state_bytes, args.lbfgs == "device"));
+        let (ev, info, on_device) = gpu::evaluator(args, &geo, &cfg, &plan, &probe.part, comm.rank(), local_members, want)?;
+        // Every rank or none.
+        lbfgs_device = global_sum(comm, if on_device { 0.0 } else { 1.0 }) == 0.0;
         probe.set_evaluator(Box::new(ev.share(&plan, 1)));
         gpu_info = info;
         Some(ev)
     } else {
         None
     };
-    let (s, e) = probe.owned();
-    let (s, e) = (s as usize, e as usize);
 
     // Target slice, standardised with global moments (two passes).
     let raw = read_map_range(&args.target, s, e)?;
@@ -929,14 +1000,33 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
             kurtosis.as_ref(),
             cross.as_ref(),
         );
-        let f = |p: &[f64]| {
-            let t = Instant::now();
-            let out = dobj.loss_and_grad(p, &tick);
-            tick("host_evaluations", t);
-            out
-        };
-        device_history = Some(run_lbfgs_preconditioned(comm, &mut x, &opts, precond.as_mut().map(|p| p as &mut dyn Preconditioner), f, print));
+        if lbfgs_device {
+            // Variable, gradients and history on the device.
+            let space = stl_gpu::lbfgs::DeviceSpace::new(dev.gpu());
+            let mut xd = space.gpu().upload(&x);
+            let f = |p: &stl_gpu::CudaSlice<f64>| {
+                let t = Instant::now();
+                let out = dobj.loss_and_grad_device(p, &tick);
+                tick("host_evaluations", t);
+                out
+            };
+            device_history = Some(stl_mpi::synthesis::run_lbfgs_in(comm, &space, &mut xd, &opts, f, print));
+            x = space.gpu().download(&xd);
+        } else {
+            let f = |p: &[f64]| {
+                let t = Instant::now();
+                let out = dobj.loss_and_grad(p, &tick);
+                tick("host_evaluations", t);
+                out
+            };
+            device_history = Some(run_lbfgs_preconditioned(comm, &mut x, &opts, precond.as_mut().map(|p| p as &mut dyn Preconditioner), f, print));
+        }
     }
+    // L-BFGS on the device with an objective on the host.
+    #[cfg(feature = "gpu")]
+    let lbfgs_gpu: Option<std::sync::Arc<stl_gpu::Gpu>> = device.as_ref().filter(|_| lbfgs_device).map(|d| d.gpu());
+    #[cfg(not(feature = "gpu"))]
+    let lbfgs_gpu: Option<std::convert::Infallible> = None;
     let history = if let Some(h) = device_history {
         h
     } else if args.niter == 0 {
@@ -948,7 +1038,7 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
             tick("host_evaluations", t);
             out
         };
-        run_lbfgs_preconditioned(comm, &mut x, &opts, precond.as_mut().map(|p| p as &mut dyn Preconditioner), f, print)
+        minimise(comm, &mut x, &opts, precond.as_mut().map(|p| p as &mut dyn Preconditioner), lbfgs_gpu.as_ref(), f, print, &tick)
     } else {
         let loss_and_grad = |p: &[f64]| {
             let t_eval = Instant::now();
@@ -1008,7 +1098,7 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
             tick("host_evaluations", t_eval);
             (loss, g)
         };
-        run_lbfgs_preconditioned(comm, &mut x, &opts, precond.as_mut().map(|p| p as &mut dyn Preconditioner), loss_and_grad, print)
+        minimise(comm, &mut x, &opts, precond.as_mut().map(|p| p as &mut dyn Preconditioner), lbfgs_gpu.as_ref(), loss_and_grad, print, &tick)
     };
     let seconds = started.elapsed().as_secs_f64();
     // L-BFGS: what the evaluations leave of the run (two-loop recursion,
@@ -1247,6 +1337,12 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
         return Ok(None);
     }
     let synthesis_files: Vec<PathBuf> = (0..members).map(|m| member_file(m, "_synthesis_nested.npy")).collect();
+    let lbfgs_report = serde_json::json!({
+        "on": if lbfgs_device { "device" } else { "host" },
+        "option": args.lbfgs,
+        "history_size": args.history_size,
+        "state_bytes_per_rank_estimate": if lbfgs_device { lbfgs_state_bytes } else { 0 },
+    });
     let mut report = serde_json::json!({
         "mode": "rust-local",
         "nside": nside,
@@ -1308,6 +1404,7 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
         "timers_seconds": timers,
         "mpi_calls": mpi_calls,
     });
+    report["lbfgs"] = lbfgs_report;
     report["precondition"] = precond_info;
     std::fs::write(file(".json"), serde_json::to_string_pretty(&report).unwrap()).map_err(|e| e.to_string())?;
     Ok(Some(report))
@@ -1351,7 +1448,7 @@ pub fn statistics_of_maps<C: Comm>(args: &Args, maps: &[PathBuf], norm: Option<&
     let mut gpu_info = serde_json::Value::Null;
     #[cfg(feature = "gpu")]
     let _device = if args.gpu {
-        let (ev, info) = gpu::evaluator(args, &geo, &cfg, &plan, &probe.part, comm.rank(), 1)?;
+        let (ev, info, _) = gpu::evaluator(args, &geo, &cfg, &plan, &probe.part, comm.rank(), 1, None)?;
         probe.set_evaluator(Box::new(ev.share(&plan, 1)));
         gpu_info = info;
         Some(ev)
@@ -1427,15 +1524,27 @@ mod gpu {
         part: &Partition,
         rank: usize,
         batch: usize,
-    ) -> Result<(GpuEvaluator<'a>, serde_json::Value), String> {
+        lbfgs: Option<(usize, bool)>,
+    ) -> Result<(GpuEvaluator<'a>, serde_json::Value, bool), String> {
         let gpu = Arc::new(Gpu::for_rank(rank)?);
+        // L-BFGS on the device (`lbfgs`: its state's bytes, and whether
+        // --lbfgs device asked for it), reserved from the engine's memory;
+        // 'auto' when it takes at most a quarter of the free memory.
+        let lbfgs_on_device = match lbfgs {
+            None => false,
+            Some((bytes, forced)) => forced || bytes <= gpu.memory().0 / 4,
+        };
+        let reserve_bytes = match lbfgs {
+            Some((bytes, _)) if lbfgs_on_device => bytes,
+            _ => 0,
+        };
         let (cache, host) = match &args.geometry_cache {
             Some(p) => GeometryCache::policy(p).ok_or("--geometry-cache: unknown policy")?,
             None => (GeometryCache::parse(&args.gpu_cache).ok_or("--gpu-cache: unknown policy")?, false),
         };
         let host_cache_bytes = if host { stl_gpu::host_cache_budget() } else { 0 };
         let host_calibrate = args.geometry_cache.as_deref() == Some("auto");
-        let mut opts = GpuOptions { block_rows: args.gpu_block_rows, cache, host_cache_bytes, host_calibrate, ..Default::default() };
+        let mut opts = GpuOptions { block_rows: args.gpu_block_rows, cache, host_cache_bytes, host_calibrate, reserve_bytes, ..Default::default() };
         if let Some(c) = &args.gpu_conv {
             opts.conv = ConvForm::parse(c).ok_or("--gpu-conv: unknown form")?;
         }
@@ -1462,7 +1571,8 @@ mod gpu {
             "decimation_rows_bytes": engine.memory_parts().1,
             "geometry_cache_budget_bytes": engine.geometry_cache().1,
             "geometry_host_budget_bytes": engine.geometry_host().0,
+            "lbfgs_reserved_bytes": reserve_bytes,
         });
-        Ok((GpuEvaluator::new(engine, plan), info))
+        Ok((GpuEvaluator::new(engine, plan), info, lbfgs_on_device))
     }
 }
