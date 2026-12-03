@@ -256,7 +256,10 @@ history of m pairs).
   a quarter of the free device memory and no `--precondition` is given
   (the band preconditioners are host operators); every rank or none.
   `--lbfgs device` forces it, `--lbfgs host` keeps the host path. The
-  report's `lbfgs` block says where it ran.
+  report's `lbfgs` block says where it ran. Each rank checks and reserves
+  its own state: with several ranks sharing one device (thread ranks,
+  `STL_GPU_DEVICE`), their states add up on it, so prefer `--lbfgs host`
+  when they do not fit together.
 - **Timers.** `host_evaluations` is the objective with its device sweeps
   (the device objective synchronises before returning, so its kernels are
   not charged to L-BFGS); `host_lbfgs` is the rest of the run, now the

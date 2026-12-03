@@ -598,6 +598,8 @@ fn minimise<C: Comm>(
 ) -> Vec<f64> {
     #[cfg(feature = "gpu")]
     if let Some(gpu) = device {
+        // The band preconditioners are host operators: no device L-BFGS with them.
+        assert!(precond.is_none(), "L-BFGS on the device takes no preconditioner");
         let space = stl_gpu::lbfgs::DeviceSpace::new(gpu.clone());
         let mut xd = gpu.upload(x);
         let g = |p: &stl_gpu::CudaSlice<f64>| {
