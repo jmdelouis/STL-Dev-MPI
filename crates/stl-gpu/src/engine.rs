@@ -231,6 +231,9 @@ pub struct GpuOptions {
     pub host_calibrate: bool,
     /// Host threads for the setup.
     pub threads: usize,
+    /// Device bytes left to others (L-BFGS on the device): taken off the
+    /// free memory the field store, the blocks and the cache are sized from.
+    pub reserve_bytes: usize,
 }
 
 impl Default for GpuOptions {
@@ -250,6 +253,7 @@ impl Default for GpuOptions {
             host_cache_bytes: 0,
             host_calibrate: false,
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            reserve_bytes: 0,
         }
     }
 }
@@ -568,6 +572,7 @@ impl<'a> GpuEngine<'a> {
         let bc = batch * channels;
         let held: Vec<usize> = part.layouts.iter().map(|x| x.len()).collect();
         let (free, _total) = gpu.memory();
+        let free = free.saturating_sub(opts.reserve_bytes);
         // Held cells of the levels with a decimation: about 30 + 7.5 nonzero
         // weights (12 bytes) per coarse / fine row, plus the block topology.
         let csr_bytes: usize =
@@ -635,7 +640,7 @@ impl<'a> GpuEngine<'a> {
             opts.cache_bytes
         } else {
             let (free_now, _) = gpu.memory();
-            free_now.saturating_sub(field_doubles * 8 + largest * per_row + (512 << 20)) * 4 / 5
+            free_now.saturating_sub(field_doubles * 8 + largest * per_row + (512 << 20) + opts.reserve_bytes) * 4 / 5
         };
         let cache_mode = match opts.cache {
             GeometryCache::Auto if whole_total <= cache_bytes => GeometryCache::Full,

@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::Arc;
 
-const SOURCE: &str = concat!(include_str!("kernels.cu"), include_str!("harmonic.cu"), include_str!("planar.cu"), include_str!("disc.cu"), include_str!("nn.cu"));
+const SOURCE: &str = concat!(include_str!("kernels.cu"), include_str!("harmonic.cu"), include_str!("planar.cu"), include_str!("disc.cu"), include_str!("nn.cu"), include_str!("lbfgs.cu"));
 
-const KERNELS: [&str; 113] = [
+const KERNELS: [&str; 117] = [
     "disc_terms",
     "disc_terms_rev",
     "ring_thetas",
@@ -127,6 +127,10 @@ const KERNELS: [&str; 113] = [
     "nn_add_f64",
     "nn_adam",
     "nn_axpy",
+    "lb_reduce",
+    "lb_fma",
+    "lb_scale",
+    "lb_sub",
 ];
 
 /// Compiles the kernels to a native binary for the device (`sm_XY`): a
@@ -353,6 +357,15 @@ impl Gpu {
         let mut out = vec![0.0; s.len()];
         par_copy(&mut out, stage.as_slice().unwrap());
         out
+    }
+
+    /// A new device buffer of `n` values, not initialised (a null buffer if
+    /// `n == 0`).
+    pub fn uninit(&self, n: usize) -> CudaSlice<f64> {
+        if n == 0 {
+            return self.stream.null().unwrap();
+        }
+        unsafe { self.stream.alloc::<f64>(n) }.expect("device allocation")
     }
 
     /// A new zero-filled device buffer of `n` values (a null buffer if `n == 0`).

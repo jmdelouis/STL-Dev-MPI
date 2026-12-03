@@ -147,3 +147,65 @@ fn trajectory_matches_stl_dev() {
     );
     assert_eq!(printed, reference.len());
 }
+
+/// L-BFGS on the device (`stl_gpu::lbfgs::DeviceSpace`) follows the host
+/// L-BFGS on the same device objective (STL-Dev's fixture, `STL_RANKS`
+/// ranks): the same evaluations, the losses to rounding and at STL-Dev's
+/// printed precision, and the same values to the bit from run to run.
+#[test]
+fn device_lbfgs_trajectory() {
+    use stl_gpu::lbfgs::DeviceSpace;
+    use stl_gpu::CudaSlice;
+    use stl_mpi::synthesis::run_lbfgs_in;
+    if Gpu::count().map_or(true, |n| n == 0) {
+        eprintln!("no device, test skipped");
+        return;
+    }
+    let fx = fixture();
+    let (geo, cfg, plan) = (fx.geometry(), fx.config(), fx.plan());
+    let reference = fx.f64("loss_history");
+    let ranks: usize = std::env::var("STL_RANKS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let opts = LbfgsOptions { max_iter: fx.int("niter") as usize, history_size: fx.int("history_size") as usize, ..Default::default() };
+    // (host L-BFGS, device L-BFGS twice), losses and rank 0's final slice.
+    let out = run_ranks(ranks, |comm| {
+        let gpu = Arc::new(Gpu::for_rank(comm.rank()).unwrap());
+        let dummy = vec![Complex64::new(0.0, 0.0); plan.len()];
+        let mut probe = Objective::new(&geo, &cfg, &plan, &dummy, 1, 1, comm);
+        let engine = GpuEngine::new(gpu.clone(), &geo, &cfg, probe.part.clone(), 1, 1, &GpuOptions::default());
+        probe.set_evaluator(Box::new(GpuEvaluator::new(engine, &plan)));
+        let target = probe.statistics(&probe.slice(&fx.f64("target_map")));
+        let ev = probe.take_evaluator().unwrap();
+        let mut obj = Objective::new(&geo, &cfg, &plan, &target, 1, 1, comm);
+        obj.set_evaluator(ev);
+        let x0 = obj.slice(&fx.f64("initial_map"));
+        let mut xh = x0.clone();
+        let host = run_lbfgs(&obj, &mut xh, &opts, |_, _, _| {});
+        let device = |_| {
+            let space = DeviceSpace::new(gpu.clone());
+            let mut xd = gpu.upload(&x0);
+            let f = |p: &CudaSlice<f64>| {
+                let (l, g) = obj.loss_and_grad(&gpu.download(p));
+                (l, gpu.upload(&g))
+            };
+            let h = run_lbfgs_in(comm, &space, &mut xd, &opts, f, |_, _, _| {});
+            (h, gpu.download(&xd))
+        };
+        let (d1, x1) = device(0);
+        let (d2, x2) = device(1);
+        assert!(d1 == d2 && x1 == x2, "rank {}: device L-BFGS differs from run to run", comm.rank());
+        let dx = x1.iter().zip(&xh).fold(0f64, |m, (a, b)| m.max((a - b).abs()));
+        drop(obj);
+        (host, d1, dx)
+    });
+    let (host, dev, dx) = &out[0];
+    assert_eq!(dev.len(), host.len(), "number of evaluations");
+    assert_eq!(dev.len(), reference.len(), "number of evaluations (STL-Dev)");
+    let worst = dev.iter().zip(host).fold(0f64, |m, (a, b)| m.max((a - b).abs() / b));
+    let printed = dev.iter().zip(&reference).take_while(|(a, b)| same_printed(**a, **b)).count();
+    eprintln!(
+        "P={ranks}: device vs host L-BFGS: max relative loss difference {worst:.1e}, max |x_dev - x_host| {dx:.1e}; {printed} / {} losses at STL-Dev's printed precision",
+        reference.len()
+    );
+    assert!(worst <= 1e-9, "device vs host L-BFGS {worst:e}");
+    assert_eq!(printed, reference.len());
+}

@@ -13,6 +13,9 @@
 //! kappa's derivative (recomputed, the same values).  Transfers go through
 //! a page-locked buffer: maps up twice, the gradient down twice and up once
 //! per evaluation with the kappa statistics, else up once and down once.
+//! With L-BFGS on the device (`loss_and_grad_device`) the map and the
+//! gradient stay there: no transfer, the gradient kept on the device
+//! during the kappa sweep (its room is in the L-BFGS reservation).
 //!
 //! With several ranks per group of members, every rank works on its owned
 //! slice (copied to and from the engine's layout on the device); the
@@ -154,14 +157,42 @@ impl<'o, 's, 'k, 'a, C: Comm> DeviceObjective<'o, 's, 'k, 'a, C> {
     /// Loss and gradient (owned slices of this group's members) of the map
     /// `p`; `tick` takes the wall time of the phases.
     pub fn loss_and_grad(&mut self, p: &[f64], tick: &dyn Fn(&'static str, Instant)) -> (f64, Vec<f64>) {
+        let (loss, g) = self.evaluate(Map::Host(p), tick);
+        let t = Instant::now();
+        let out = self.gpu.download_staged(&g, &mut self.stage);
+        tick("device_transfers", t);
+        (loss, out)
+    }
+
+    /// [`loss_and_grad`](Self::loss_and_grad) of the map `x` on the device
+    /// (L-BFGS on the device): the gradient stays there, no map is
+    /// transferred (but the owned slices with `--marginal-weight` on several
+    /// ranks per group, whose ranks' orders merge on the host).  The
+    /// synthesis gradient stays on the device during the kappa sweep: one
+    /// vector more than the host path, counted in the L-BFGS state.
+    pub fn loss_and_grad_device(&mut self, x: &CudaSlice<f64>, tick: &dyn Fn(&'static str, Instant)) -> (f64, CudaSlice<f64>) {
+        let out = self.evaluate(Map::Device(x), tick);
+        // The gradient's kernels end here, not in the L-BFGS that reads it.
+        let t = Instant::now();
+        self.gpu.sync();
+        tick("host_synthesis_objective", t);
+        out
+    }
+
+    fn evaluate(&mut self, p: Map, tick: &dyn Fn(&'static str, Instant)) -> (f64, CudaSlice<f64>) {
         let gpu = self.gpu.clone();
         let obj = self.obj;
         let ex = obj.exchange();
         let comm = obj.comm;
         let (rows, len, lay) = (self.rows, self.len, self.lay);
         let t = Instant::now();
-        let x = gpu.upload_staged(p, &mut self.stage);
+        let x = match p {
+            Map::Host(p) => gpu.upload_staged(p, &mut self.stage),
+            Map::Device(x) => gpu.copy(x),
+        };
         tick("device_transfers", t);
+        // The host copy of the map, for the marginal on several ranks.
+        let mut host_map: Option<Vec<f64>> = None;
 
         // Synthesis statistics and their gradient.
         let t = Instant::now();
@@ -216,6 +247,10 @@ impl<'o, 's, 'k, 'a, C: Comm> DeviceObjective<'o, 's, 'k, 'a, C> {
                         // The ranks' orders merged on the host: the target
                         // value of every owned pixel, in pixel order.
                         let perm = gpu.download(perm);
+                        let p: &[f64] = match p {
+                            Map::Host(p) => p,
+                            Map::Device(x) => host_map.get_or_insert_with(|| gpu.download(x)),
+                        };
                         let t = gpu.upload(&mg.matched_sorted(&p[row * len..(row + 1) * len], &perm, self.start, comm));
                         marginal_row(&gpu, gpu.at(&x, row * len), identity, &t, coef, gpu.at(&g, row * len))
                     }
@@ -236,11 +271,18 @@ impl<'o, 's, 'k, 'a, C: Comm> DeviceObjective<'o, 's, 'k, 'a, C> {
                 tick("host_kappa_transform", t);
                 if let (Some(ens), Some(ev)) = (part.ensemble, part.evaluator.as_mut()) {
                     // The kappa sweep with nothing else on the device: the
-                    // gradient waits on the host, x and dk are dropped.
+                    // gradient waits on the host (on the device with the
+                    // map there), x and dk are dropped.
                     let t = Instant::now();
                     drop((x, dk));
-                    let g_host = gpu.download_staged(&g, &mut self.stage);
-                    drop(g);
+                    let parked = match p {
+                        Map::Host(_) => {
+                            let g_host = gpu.download_staged(&g, &mut self.stage);
+                            drop(g);
+                            Err(g_host)
+                        }
+                        Map::Device(_) => Ok(g),
+                    };
                     tick("device_transfers", t);
                     let t = Instant::now();
                     let (values, _) = ev.forward_device(ex, lay.to_layout(&gpu, k), false);
@@ -250,9 +292,18 @@ impl<'o, 's, 'k, 'a, C: Comm> DeviceObjective<'o, 's, 'k, 'a, C> {
                     loss += lk;
                     tick("host_kappa_objective", t);
                     let t = Instant::now();
-                    let x = gpu.upload_staged(p, &mut self.stage);
-                    g = gpu.upload_staged(&g_host, &mut self.stage);
-                    drop(g_host);
+                    let x = match (p, parked) {
+                        (Map::Host(p), Err(g_host)) => {
+                            let x = gpu.upload_staged(p, &mut self.stage);
+                            g = gpu.upload_staged(&g_host, &mut self.stage);
+                            x
+                        }
+                        (Map::Device(xd), Ok(gd)) => {
+                            g = gd;
+                            gpu.copy(xd)
+                        }
+                        _ => unreachable!(),
+                    };
                     tick("device_transfers", t);
                     let t = Instant::now();
                     dk = table.apply(&gpu, &x, tg, tk).1;
@@ -296,12 +347,15 @@ impl<'o, 's, 'k, 'a, C: Comm> DeviceObjective<'o, 's, 'k, 'a, C> {
             tick("host_kurtosis", t);
         }
         drop((source, dk));
-
-        let t = Instant::now();
-        let out = gpu.download_staged(&g, &mut self.stage);
-        tick("device_transfers", t);
-        (loss, out)
+        (loss, g)
     }
+}
+
+/// The map of an evaluation: on the host (uploaded) or on the device.
+#[derive(Clone, Copy)]
+enum Map<'p> {
+    Host(&'p [f64]),
+    Device(&'p CudaSlice<f64>),
 }
 
 #[cfg(test)]
@@ -420,6 +474,9 @@ mod tests {
             for p in [&x, &moved] {
                 let (lh, gh) = host(p);
                 let (ld, gd) = dobj.loss_and_grad(p, &|_, _| {});
+                // The map and gradient on the device: the same values to the bit.
+                let (lv, gv) = dobj.loss_and_grad_device(&gpu.upload(p), &|_, _| {});
+                assert!(lv == ld && gpu.download(&gv) == gd, "device map: loss {lv} vs {ld}");
                 let scale = gh.iter().fold(0f64, |m, v| m.max(v.abs()));
                 let err = gh.iter().zip(&gd).fold(0f64, |m, (a, b)| m.max((a - b).abs())) / scale;
                 eprintln!("{ranks} ranks, rank {}: loss {lh:.15e} vs {ld:.15e} (rel {:.1e}), gradient {err:.1e} of its maximum", comm.rank(), ((lh - ld) / lh).abs());
