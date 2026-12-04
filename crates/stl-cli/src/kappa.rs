@@ -218,7 +218,7 @@ mod tests {
             let rows = stats.repeat(2);
             let mut obj = Objective::new(&geo, &cfg, &plan, &rows, 2, 1, comm);
             obj.weights = ergodic_weights(&geo, &plan, &var);
-            let ens = Ensemble { obj: &obj, cross: None, members: 2, target: &stats, scatter: None };
+            let ens = Ensemble { obj: &obj, cross: None, members: 2, target: &stats, scatter: None, independent: false };
             let term = |x: &[f64]| {
                 let (k, dk) = tf.apply(x);
                 let (l, g) = ens.loss_and_grad(&k);

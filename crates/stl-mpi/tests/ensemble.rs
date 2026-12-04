@@ -35,7 +35,7 @@ fn identical_members_match_the_single_map() {
             let (loss1, g1) = single.loss_and_grad(&single.slice(&initial));
             let rows = target.repeat(2);
             let obj = Objective::new(&geo, &cfg, &plan, &rows, 2, 1, comm);
-            let ens = Ensemble { obj: &obj, cross: None, members: 2, target: &target, scatter: None };
+            let ens = Ensemble { obj: &obj, cross: None, members: 2, target: &target, scatter: None, independent: false };
             let both = [initial.clone(), initial.clone()].concat();
             let (loss2, g2) = ens.loss_and_grad(&obj.slice(&both));
             assert!((loss2 - loss1).abs() <= 1e-13 * loss1, "P={ranks}: loss {loss2} vs {loss1}");
@@ -43,6 +43,44 @@ fn identical_members_match_the_single_map() {
             for m in 0..2 {
                 let err = (0..n).fold(0f64, |e, k| e.max((g2[m * n + k] - 0.5 * g1[k]).abs()));
                 let scale = g1.iter().fold(0f64, |e, v| e.max(v.abs()));
+                assert!(err <= 1e-12 * scale, "P={ranks}: member {m} gradient {err} vs scale {scale}");
+            }
+        });
+    }
+}
+
+/// Independent members (`--ensemble-loss independent`): the loss of two
+/// different members is the sum of their single-map losses and the gradient
+/// the two single-map gradients stacked, on 1 and 2 ranks.
+#[test]
+fn independent_members_are_single_maps() {
+    let fx = fixture();
+    let (geo, cfg, plan) = (fx.geometry(), fx.config(), fx.plan());
+    let (target_map, initial) = (fx.f64("target_map"), fx.f64("initial_map"));
+    let second: Vec<f64> = initial.iter().enumerate().map(|(p, v)| 0.7 * v + 0.3 * (0.37 * p as f64).sin()).collect();
+    let both = [initial.clone(), second.clone()].concat();
+    for ranks in [1usize, 2] {
+        run_ranks(ranks, |comm| {
+            let dummy = vec![Complex64::new(0.0, 0.0); plan.len()];
+            let probe = Objective::new(&geo, &cfg, &plan, &dummy, 1, 1, comm);
+            let target = probe.statistics(&probe.slice(&target_map));
+            let mut single = Objective::new(&geo, &cfg, &plan, &target, 1, 1, comm);
+            let weights: Vec<f64> = (0..plan.len()).map(|i| 1.0 + 0.5 * (i % 7) as f64).collect();
+            single.weights = weights.clone();
+            let (l0, g0) = single.loss_and_grad(&single.slice(&initial));
+            let (l1, g1) = single.loss_and_grad(&single.slice(&second));
+            let rows = target.repeat(2);
+            let mut obj = Objective::new(&geo, &cfg, &plan, &rows, 2, 1, comm);
+            obj.weights = weights.clone();
+            let ens = Ensemble { obj: &obj, cross: None, members: 2, target: &target, scatter: None, independent: true };
+            let (loss, g) = ens.loss_and_grad(&obj.slice(&both));
+            let sum = l0 + l1;
+            assert!((loss - sum).abs() <= 1e-12 * sum, "P={ranks}: loss {loss} vs {sum}");
+            let n = g0.len();
+            assert_eq!(g.len(), 2 * n);
+            let scale = g0.iter().chain(&g1).fold(0f64, |e, v| e.max(v.abs()));
+            for (m, gm) in [&g0, &g1].into_iter().enumerate() {
+                let err = (0..n).fold(0f64, |e, k| e.max((g[m * n + k] - gm[k]).abs()));
                 assert!(err <= 1e-12 * scale, "P={ranks}: member {m} gradient {err} vs scale {scale}");
             }
         });
@@ -66,11 +104,11 @@ fn gradient_matches_finite_differences() {
         let obj = Objective::new(&geo, &cfg, &plan, &rows, 2, 1, comm);
         let x = obj.slice(&both);
         // Scatter term with an expectation half the members' scatter (D / sigma^2 - 1 = 1).
-        let plain = Ensemble { obj: &obj, cross: None, members: 2, target: &target, scatter: None };
+        let plain = Ensemble { obj: &obj, cross: None, members: 2, target: &target, scatter: None, independent: false };
         let values = obj.statistics(&x);
         let sigma2: Vec<f64> = plain.scatter(&values, &plain.mean(&values)).iter().map(|d| 0.5 * d + 1e-30).collect();
         for scatter in [None, Some((0.7, &sigma2[..]))] {
-            let ens = Ensemble { obj: &obj, cross: None, members: 2, target: &target, scatter };
+            let ens = Ensemble { obj: &obj, cross: None, members: 2, target: &target, scatter, independent: false };
             let (_, g) = ens.loss_and_grad(&x);
             let len = x.len() / 2;
             // Pixels of both members, perturbed on rank 0 only (the loss is collective).
