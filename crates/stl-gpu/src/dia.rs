@@ -42,6 +42,13 @@ pub fn tables() -> bool {
     std::env::var("STL_DIA_TABLES").map_or(true, |v| v != "0")
 }
 
+/// Whether the adjoint runs in two passes through the tables (`dia_adj_u`,
+/// `dia_adj_gather`; `STL_DIA_ADJ=gather`: the single gather `dia_adj`).
+/// The same sums in the same order.
+pub fn two_pass() -> bool {
+    std::env::var("STL_DIA_ADJ").map_or(true, |v| v != "gather")
+}
+
 /// Lanes per cell of the adjoint (`STL_DIA_LANES`, a power of two <= 32).
 pub fn lanes() -> usize {
     let l = std::env::var("STL_DIA_LANES").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
@@ -515,6 +522,55 @@ impl DiaGeometry {
         let gt = gpu.rzeros(n * rg2);
         gpu.launch1("dia_gin_t", n * rg2, &[gin, gin_stride.into(), (rg2 as i32).into(), n.into(), gpu.a(&gt)]);
         let lpc = lanes();
+        if let (Some((_, aoff, aent)), true) = (&self.tables, two_pass() && self.g <= 8) {
+            // The two passes, by chunks of input rows within the budget of u.
+            let coef = self.coef.as_ref().expect("stripped geometry");
+            let budget = std::env::var("STL_DIA_U_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024) << 20;
+            let per_row = (self.slots * n * gpu.real_bytes).max(1);
+            let chunk = (budget / per_row).max(RC).min(rows_in);
+            let u = gpu.rzeros(self.slots * n * chunk);
+            for r_lo in (0..rows_in).step_by(chunk) {
+                let r_cnt = (rows_in - r_lo).min(chunk);
+                gpu.launch1(
+                    "dia_adj_u",
+                    n * r_cnt,
+                    &[
+                        gpu.a(coef),
+                        gpu.a(&self.mask),
+                        (self.g as i32).into(),
+                        self.k.into(),
+                        gpu.a(&gt),
+                        (rows_in as i32).into(),
+                        row0.into(),
+                        n.into(),
+                        (r_lo as i32).into(),
+                        (r_cnt as i32).into(),
+                        gpu.a(&u),
+                    ],
+                );
+                gpu.launch1(
+                    "dia_adj_gather",
+                    lpc * self.n_dest * r_cnt.div_ceil(RC),
+                    &[
+                        gpu.a(&self.dest),
+                        self.n_dest.into(),
+                        gpu.a(aoff),
+                        gpu.a(aent),
+                        gpu.a(&u),
+                        row0.into(),
+                        n.into(),
+                        (r_lo as i32).into(),
+                        (r_cnt as i32).into(),
+                        dmap,
+                        out,
+                        out_stride.into(),
+                        (accumulate as i32).into(),
+                        (lpc as i32).into(),
+                    ],
+                );
+            }
+            return;
+        }
         gpu.launch1(
             "dia_adj",
             lpc * self.n_dest * rows_in.div_ceil(RC),

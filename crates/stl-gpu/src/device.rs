@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 const SOURCE: &str = concat!(include_str!("kernels.cu"), include_str!("harmonic.cu"), include_str!("planar.cu"), include_str!("disc.cu"), include_str!("nn.cu"), include_str!("lbfgs.cu"));
 
-const KERNELS: [&str; 121] = [
+const KERNELS: [&str; 123] = [
+    "dia_adj_u",
+    "dia_adj_gather",
     "to_real",
     "from_real",
     "disc_terms",
@@ -171,6 +173,36 @@ fn compile(major: i32, minor: i32, real32: bool) -> Result<Ptx, String> {
     }
 }
 
+/// The device's default stream-ordered memory pool.
+fn default_pool(ctx: &CudaContext) -> Option<sys::CUmemoryPool> {
+    ctx.bind_to_thread().ok()?;
+    let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
+    unsafe { sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()) }.result().ok()?;
+    Some(pool)
+}
+
+/// Keeps freed device memory in the stream-ordered pool instead of handing
+/// it back to the device at every synchronisation (release threshold at its
+/// maximum; `STL_GPU_POOL_KEEP=0`: the driver's default, 0): the buffers of
+/// a sweep are then reallocated from the pool, without mapping memory again
+/// (measured: cuMemAllocAsync took a third of an evaluation of 100 maps at
+/// nside 128 on an A100 before).
+fn keep_pool(ctx: &CudaContext) {
+    if std::env::var("STL_GPU_POOL_KEEP").is_ok_and(|v| v == "0") {
+        return;
+    }
+    if let Some(pool) = default_pool(ctx) {
+        let mut threshold = u64::MAX;
+        unsafe {
+            let _ = sys::cuMemPoolSetAttribute(
+                pool,
+                sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                &mut threshold as *mut u64 as *mut c_void,
+            );
+        }
+    }
+}
+
 /// A kernel argument (passed by value).
 #[derive(Clone, Copy, Debug)]
 pub enum Arg {
@@ -261,6 +293,7 @@ impl Gpu {
         // A single stream per rank: no cross-stream event bookkeeping.
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream().map_err(err)?;
+        keep_pool(&ctx);
         let (major, minor) = ctx.compute_capability().map_err(err)?;
         let module = ctx.load_module(compile(major, minor, false)?).map_err(err)?;
         let mut funcs = HashMap::new();
@@ -386,10 +419,23 @@ impl Gpu {
         self.ctx.ordinal()
     }
 
-    /// Free and total device memory, bytes.
+    /// Free and total device memory, bytes; the memory the stream-ordered
+    /// pool keeps without a buffer in it counts as free (allocations reuse it).
     pub fn memory(&self) -> (usize, usize) {
         self.ctx.bind_to_thread().unwrap();
-        self.ctx.mem_get_info().unwrap()
+        let (free, total) = self.ctx.mem_get_info().unwrap();
+        let attr = |a: sys::CUmemPool_attribute, pool: sys::CUmemoryPool| {
+            let mut v: u64 = 0;
+            unsafe { sys::cuMemPoolGetAttribute(pool, a, &mut v as *mut u64 as *mut c_void) }.result().ok().map(|_| v as usize)
+        };
+        let slack = default_pool(&self.ctx)
+            .and_then(|pool| {
+                let reserved = attr(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, pool)?;
+                let used = attr(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT, pool)?;
+                Some(reserved.saturating_sub(used))
+            })
+            .unwrap_or(0);
+        ((free + slack).min(total), total)
     }
 
     /// A new device buffer holding `v` (a null buffer if `v` is empty).

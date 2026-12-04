@@ -1061,6 +1061,89 @@ extern "C" __global__ void dia_adjlist(
     if (!entries) counts[s] = c;
 }
 
+// The adjoint in two passes (dia_adj_u then dia_adj_gather), the same sums
+// as dia_adj through the tables: first every row contracts its cotangents
+// with the coefficients of each of its used diagonals, once,
+// u[(s n_rows + i) r_cnt + rr] = sum_{g, o} coef[s, k, g, o] gt[i, r, g, o]
+// for k = row0 + i and the input rows r = r_lo + rr (go increasing, the
+// order of dia_adj), instead of every reached cell reading the row's
+// cotangents again (G 2 values per diagonal: the adjoint read ~8 times the
+// data of the forward sweep).
+extern "C" __global__ void dia_adj_u(
+    const real* coef, const u32* mask, int G, i64 K, const real* gt, int R,
+    i64 row0, i64 n_rows, int r_lo, int r_cnt, real* u)
+{
+    i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_rows * (i64)r_cnt) return;
+    int rr = (int)(t % r_cnt);
+    i64 i = t / r_cnt;
+    i64 k = row0 + i;
+    int ns = __popc(mask[3 * k]) + __popc(mask[3 * k + 1]) + __popc(mask[3 * k + 2]);
+    const real* gr = gt + i * (i64)R * G * 2 + (i64)(r_lo + rr) * G * 2;
+    real g[16];
+    int G2 = G * 2 < 16 ? G * 2 : 16;
+    for (int go = 0; go < G2; go++) g[go] = gr[go];
+    for (i64 s = 0; s < ns; s++) {
+        const real* cr = coef + (s * K + k) * G * 2;
+        real v = (real)0;
+        for (int go = 0; go < G2; go++) v += cr[go] * g[go];
+        u[(s * n_rows + i) * r_cnt + rr] = v;
+    }
+}
+
+// The gather of dia_adj from u (dia_adj_u): per reached cell, the entries
+// of dia_adjlist, lane `sub` of lpc taking every lpc-th one, combined by the
+// fixed shuffle tree; out[(r_lo + r) out_stride + dmap(dest[s])].
+extern "C" __global__ void dia_adj_gather(
+    const u32* dest, i64 n_dest, const u32* aoff, const u64* aent, const real* u,
+    i64 row0, i64 n_rows, int r_lo, int r_cnt,
+    const int* dmap, real* out, i64 out_stride, int accumulate, int lpc)
+{
+    i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    int lane = threadIdx.x & 31;
+    int sub = lane & (lpc - 1);
+    i64 unit = t / lpc;
+    int n_rc = (r_cnt + RC - 1) / RC;
+    bool valid = unit < n_dest * (i64)n_rc;
+    i64 s = valid ? unit % n_dest : 0;
+    int q0 = valid ? (int)(unit / n_dest) * RC : 0;
+    int nr = r_cnt - q0 < RC ? r_cnt - q0 : RC;
+    u32 j = valid ? dest[s] : 0;
+    i64 dst = !valid ? -1 : (dmap ? (i64)dmap[j] : (i64)j);
+    valid = valid && dst >= 0;
+    real acc[RC];
+#pragma unroll
+    for (int jj = 0; jj < RC; jj++) acc[jj] = (real)0;
+    bool any = false;
+    if (valid) {
+        for (u32 e = aoff[s] + sub; e < aoff[s + 1]; e += lpc) {
+            u64 v = aent[e];
+            i64 k = (i64)(v >> 7), slot = (i64)(v & 127u);
+            i64 ri = k - row0;
+            if (ri < 0 || ri >= n_rows) continue;
+            any = true;
+            const real* up = u + (slot * n_rows + ri) * r_cnt + q0;
+#pragma unroll
+            for (int jj = 0; jj < RC; jj++)
+                if (jj < nr) acc[jj] += up[jj];
+        }
+    }
+    unsigned ballot = __ballot_sync(0xffffffffu, any);
+    unsigned group = lpc == 32 ? 0xffffffffu : ((1u << lpc) - 1u) << (lane & ~(lpc - 1));
+    any = (ballot & group) != 0u;
+#pragma unroll
+    for (int jj = 0; jj < RC; jj++)
+        for (int off = lpc >> 1; off > 0; off >>= 1) acc[jj] += __shfl_down_sync(0xffffffffu, acc[jj], off, lpc);
+    if (!valid || !any || sub != 0) return;
+#pragma unroll
+    for (int jj = 0; jj < RC; jj++) {
+        if (jj < nr) {
+            real* o = out + (i64)(r_lo + q0 + jj) * out_stride + dst;
+            if (accumulate) *o += acc[jj]; else *o = acc[jj];
+        }
+    }
+}
+
 // Adjoint of dia_fwd for the rows k in [row0, row0 + n_rows) (gt from
 // dia_gin_t: `[n_rows, R, G, 2]` at k - row0), gathered per grid cell
 // dest[s] over the rows at the offsets v of the window [-W, W]^2 in the
