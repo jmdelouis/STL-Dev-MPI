@@ -858,6 +858,33 @@ extern "C" __global__ void dia_pack(const double* dense, i64 K, int G, int D, co
 // Gauges per thread of dia_fwd.
 #define GB 4
 
+// Index tables of a DIA geometry, built once (they depend on the
+// decomposition only): cellpos[s K + k] the grid position read by the s-th
+// used diagonal of row k (-1: off the grid or at a missing vertex
+// quadrant), the read of dia_fwd without the pixel arithmetic and the grid
+// search.
+extern "C" __global__ void dia_cellpos(
+    const u32* mask, i64 K, const int* doff, const i64* rows, i64 nside, int order,
+    const i64* grid, i64 n_grid, i64 own_start, i64 own_end, i64 own_pos0, int* cellpos)
+{
+    i64 k = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= K) return;
+    i64 xr, yr, fr;
+    nest2xyf(rows[k], order, &xr, &yr, &fr);
+    i64 slot = 0;
+    for (int w = 0; w < 3; w++) {
+        u32 m = mask[3 * k + w];
+        while (m) {
+            int d = 32 * w + __ffs(m) - 1;
+            m &= m - 1;
+            i64 q = ext_pix(fr, xr + doff[2 * d], yr + doff[2 * d + 1], nside, order);
+            i64 ps = q < 0 ? -1 : grid_find(grid, n_grid, own_start, own_end, own_pos0, q);
+            cellpos[slot * K + k] = (int)ps;
+            slot++;
+        }
+    }
+}
+
 // out[((r * G + g) * 2 + o) * out_stride + opos(i)] = sum_d coef[g, o, d, k]
 // x[r, cell(k, d)] for the rows k = row0 + i (i < n_sel), over the
 // diagonals the row uses in increasing order (the others are zero for
@@ -869,7 +896,7 @@ extern "C" __global__ void dia_fwd(
     const i64* rows, i64 nside, int order,
     const i64* grid, i64 n_grid, i64 own_start, i64 own_end, i64 own_pos0,
     const double* x, const int* xmap, i64 x_stride, int R,
-    i64 row0, i64 n_sel, const u32* opos, i64 out_stride, double* out)
+    i64 row0, i64 n_sel, const u32* opos, i64 out_stride, double* out, const int* cellpos)
 {
     i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
     int n_rc = (R + RC - 1) / RC;
@@ -882,13 +909,37 @@ extern "C" __global__ void dia_fwd(
     int ng = G - g0 < GB ? G - g0 : GB;
     int nr = R - r0 < RC ? R - r0 : RC;
     i64 k = row0 + i;
-    i64 xr, yr, fr;
-    nest2xyf(rows[k], order, &xr, &yr, &fr);
     double s[GB][2][RC];
 #pragma unroll
     for (int gb = 0; gb < GB; gb++)
 #pragma unroll
         for (int j = 0; j < RC; j++) { s[gb][0][j] = 0.0; s[gb][1][j] = 0.0; }
+    if (cellpos) {
+        // The same reads and sums through the index table.
+        int ns = __popc(mask[3 * k]) + __popc(mask[3 * k + 1]) + __popc(mask[3 * k + 2]);
+        for (i64 slot = 0; slot < ns; slot++) {
+            const double* cg = coef + ((slot * K + k) * G + g0) * 2;
+            i64 ps = cellpos[slot * K + k];
+            if (ps >= 0 && xmap) ps = xmap[ps];
+            if (ps < 0) continue;
+            double xv[RC];
+#pragma unroll
+            for (int j = 0; j < RC; j++) xv[j] = j < nr ? x[(i64)(r0 + j) * x_stride + ps] : 0.0;
+#pragma unroll
+            for (int gb = 0; gb < GB; gb++) {
+                if (gb < ng) {
+                    double c0 = cg[2 * gb], c1 = cg[2 * gb + 1];
+#pragma unroll
+                    for (int j = 0; j < RC; j++) {
+                        s[gb][0][j] += c0 * xv[j];
+                        s[gb][1][j] += c1 * xv[j];
+                    }
+                }
+            }
+        }
+    } else {
+    i64 xr, yr, fr;
+    nest2xyf(rows[k], order, &xr, &yr, &fr);
     i64 slot = 0;
     for (int w = 0; w < 3; w++) {
         u32 m = mask[3 * k + w];
@@ -917,6 +968,7 @@ extern "C" __global__ void dia_fwd(
                 }
             }
         }
+    }
     }
     i64 o = opos ? (i64)opos[i] : i;
 #pragma unroll
@@ -951,6 +1003,55 @@ extern "C" __global__ void dia_gin_t(const double* gin, i64 gin_stride, int RG2,
     gt[t] = gin[(i64)c * gin_stride + i];
 }
 
+// The rows gathered by every reached cell, for dia_adj without the pixel
+// arithmetic and the row search: for dest[s], the entries (k << 7 | slot)
+// of the rows k reading it through their slot-th used diagonal, in the
+// order of the window offsets of dia_adj.  `entries` null: counts[s] = the
+// number of entries; else entries from offsets[s].
+extern "C" __global__ void dia_adjlist(
+    const u32* dest, i64 n_dest, const i64* grid, const u32* mask, i64 K, const int* dindex, int W,
+    const i64* rows, i64 blk_start, i64 blk_len, i64 blk_f0, i64 nside, int order,
+    u32* counts, const u32* offsets, u64* entries)
+{
+    i64 s = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= n_dest) return;
+    i64 q = grid[dest[s]];
+    i64 xq, yq, fq;
+    nest2xyf(q, order, &xq, &yq, &fq);
+    int side = 2 * W + 1;
+    u32 c = 0;
+    u32 o = entries ? offsets[s] : 0;
+    for (int vi = 0; vi < side * side; vi++) {
+        int vy = vi / side - W, vx = vi - (vi / side) * side - W;
+        i64 ex = xq + vx, ey = yq + vy;
+        bool inside = ex >= 0 && ex < nside && ey >= 0 && ey < nside;
+        int d = -1;
+        if (inside) {
+            d = dindex[(-vy + W) * side - vx + W];
+            if (d < 0) continue;
+        }
+        i64 rid = ext_pix(fq, ex, ey, nside, order);
+        if (rid < 0) continue;
+        i64 k = row_find(rows, K, blk_start, blk_len, blk_f0, rid);
+        if (k < 0) continue;
+        if (!inside) {
+            i64 xr, yr, fr;
+            nest2xyf(rid, order, &xr, &yr, &fr);
+            d = diag_of(xr, yr, fr, q, nside, order, dindex, W);
+            if (d < 0) continue;
+        }
+        const u32* mk = mask + 3 * k;
+        u32 mw = mk[d >> 5];
+        if (!((mw >> (d & 31)) & 1u)) continue;
+        i64 slot = __popc(mw & ((1u << (d & 31)) - 1u));
+        if (d >= 32) slot += __popc(mk[0]);
+        if (d >= 64) slot += __popc(mk[1]);
+        if (entries) entries[o + c] = ((u64)k << 7) | (u64)slot;
+        c++;
+    }
+    if (!entries) counts[s] = c;
+}
+
 // Adjoint of dia_fwd for the rows k in [row0, row0 + n_rows) (gt from
 // dia_gin_t: `[n_rows, R, G, 2]` at k - row0), gathered per grid cell
 // dest[s] over the rows at the offsets v of the window [-W, W]^2 in the
@@ -969,7 +1070,8 @@ extern "C" __global__ void dia_adj(
     const double* coef, const u32* mask, int G, i64 K, const int* dindex, int W,
     const i64* rows, i64 blk_start, i64 blk_len, i64 blk_f0, i64 nside, int order,
     const double* gt, int R, i64 row0, i64 n_rows,
-    const int* dmap, double* out, i64 out_stride, int accumulate, int lpc)
+    const int* dmap, double* out, i64 out_stride, int accumulate, int lpc,
+    const u32* aoff, const u64* aent)
 {
     i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
     int lane = threadIdx.x & 31;
@@ -989,7 +1091,29 @@ extern "C" __global__ void dia_adj(
 #pragma unroll
     for (int jj = 0; jj < RC; jj++) acc[jj] = 0.0;
     bool any = false;
-    if (valid) {
+    if (valid && aoff) {
+        // The entries of dia_adjlist: lane `sub` takes every lpc-th one.
+        for (u32 e = aoff[s] + sub; e < aoff[s + 1]; e += lpc) {
+            u64 v = aent[e];
+            i64 k = (i64)(v >> 7), slot = (i64)(v & 127u);
+            i64 ri = k - row0;
+            if (ri < 0 || ri >= n_rows) continue;
+            any = true;
+            const double* cr = coef + (slot * K + k) * G * 2;
+            const double* gr = gt + ri * RG2 + (i64)r0 * G * 2;
+            double sj[RC];
+#pragma unroll
+            for (int jj = 0; jj < RC; jj++) sj[jj] = 0.0;
+            for (int go = 0; go < G * 2; go++) {
+                double c = cr[go];
+#pragma unroll
+                for (int jj = 0; jj < RC; jj++)
+                    if (jj < nr) sj[jj] += c * gr[jj * G * 2 + go];
+            }
+#pragma unroll
+            for (int jj = 0; jj < RC; jj++) acc[jj] += sj[jj];
+        }
+    } else if (valid) {
         i64 q = grid[j];
         i64 xq, yq, fq;
         nest2xyf(q, order, &xq, &yq, &fq);
@@ -1221,8 +1345,9 @@ struct Operand {
     i64 im_off;
 };
 
-__device__ __forceinline__ void load(const Operand& o, i64 i, double* re, double* im) {
-    const double* p = (const double*)o.ptr;
+// `base`: the address the operand's `ptr` is relative to (0: absolute).
+__device__ __forceinline__ void load(const Operand& o, u64 base, i64 i, double* re, double* im) {
+    const double* p = (const double*)(base + o.ptr);
     *re = p[i];
     *im = o.im_off >= 0 ? p[o.im_off + i] : 0.0;
 }
@@ -1247,9 +1372,17 @@ __device__ __forceinline__ void mul_conj(double xr, double xi, double yr, double
 #define F_S1X 3     // S1 cross: rn(a) conj(rn(b))
 #define F_PROD 4    // a conj(b)
 
+// `bases`: the base ids of the operands, a in bits 0-7 and b in bits 8-15,
+// indices into the table of base addresses given to the kernel (id 0, or no
+// table: absolute addresses).
+__device__ __forceinline__ u64 base_of(const u64* table, int bases, int which) {
+    int id = (bases >> (8 * which)) & 0xff;
+    return table && id ? table[id] : 0;
+}
+
 struct ForwardItem {
     int kind;
-    int pad;
+    int bases;
     Operand a;
     Operand b;
     u64 mask;   // 0, or the mask indicator at pixel 0 (pixels where it is 0 are skipped)
@@ -1258,18 +1391,19 @@ struct ForwardItem {
 // Partial sums of the items over n pixels, by chunks of `chunk` pixels:
 // out[(item * n_chunks + c) * 3 + {0, 1, 2}] = (sum re, sum im, sum |f|^2)
 // over chunk c (the pixels of the item's mask), reduced in a fixed tree.
-extern "C" __global__ void coef_partial(const ForwardItem* items, i64 n, i64 chunk, int moments, double* out) {
+extern "C" __global__ void coef_partial(const ForwardItem* items, const u64* table, i64 n, i64 chunk, int moments, double* out) {
     __shared__ double sre[256], sim[256], ssq[256];
     int item = blockIdx.y;
     i64 c = blockIdx.x;
     i64 n_chunks = gridDim.x;
     ForwardItem it = items[item];
+    u64 ba = base_of(table, it.bases, 0), bb = base_of(table, it.bases, 1);
     i64 lo = c * chunk, hi = lo + chunk < n ? lo + chunk : n;
     double are, aim, bre, bim;
     double tre = 0.0, tim = 0.0, tsq = 0.0;
     for (i64 i = lo + threadIdx.x; i < hi; i += blockDim.x) {
         if (it.mask && ((const double*)it.mask)[i] == 0.0) continue;
-        load(it.a, i, &are, &aim);
+        load(it.a, ba, i, &are, &aim);
         double vre = 0.0, vim = 0.0, sq = 0.0;
         switch (it.kind) {
             case F_MEAN:
@@ -1287,7 +1421,7 @@ extern "C" __global__ void coef_partial(const ForwardItem* items, i64 n, i64 chu
                 sq = are * are + aim * aim;
                 break;
             case F_S1X: {
-                load(it.b, i, &bre, &bim);
+                load(it.b, bb, i, &bre, &bim);
                 double xr, xi, yr, yi;
                 root_normalise(are, aim, &xr, &xi);
                 root_normalise(bre, bim, &yr, &yi);
@@ -1296,7 +1430,7 @@ extern "C" __global__ void coef_partial(const ForwardItem* items, i64 n, i64 chu
                 break;
             }
             default:
-                load(it.b, i, &bre, &bim);
+                load(it.b, bb, i, &bre, &bim);
                 mul_conj(are, aim, bre, bim, &vre, &vim);
                 sq = vre * vre + vim * vim;
         }
@@ -1335,17 +1469,19 @@ extern "C" __global__ void coef_partial(const ForwardItem* items, i64 n, i64 chu
 
 struct Contrib {
     int kind;
-    int pad;
+    int bases;  // as in ForwardItem
     Operand a;
     Operand b;
     double g_re, g_im, n_total;
     u64 mask;   // as in ForwardItem: no contribution where the mask is 0
+    i64 gidx;   // >= 0: the cotangent is grad[gidx] (complex), not (g_re, g_im)
 };
 
 struct Target {
-    u64 ptr;      // re at pixel 0
+    u64 ptr;      // re at pixel 0 (relative to the base of id `base`)
     i64 im_off;   // < 0: real target (receives the real part)
     u32 start, end;
+    u32 base, pad;
 };
 
 __device__ void root_modulus_vjp(double vr, double vi, double gr, double gi, double* outr, double* outi) {
@@ -1362,18 +1498,23 @@ __device__ void root_modulus_vjp(double vr, double vi, double gr, double gi, dou
 
 // For each (target, pixel): dst (+)= the contributions of the target in
 // order (the coefficient order of the plan).
-extern "C" __global__ void coef_reverse(const Target* targets, const Contrib* contribs, i64 n) {
+extern "C" __global__ void coef_reverse(const Target* targets, const Contrib* contribs, i64 n, const u64* table, const double* grad) {
     i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     Target t = targets[blockIdx.y];
-    double* d = (double*)t.ptr;
+    double* d = (double*)((table && t.base ? table[t.base] : 0) + t.ptr);
     double dre = d[i];
     double dim = t.im_off >= 0 ? d[t.im_off + i] : 0.0;
     for (u32 q = t.start; q < t.end; q++) {
         Contrib c = contribs[q];
         if (c.mask && ((const double*)c.mask)[i] == 0.0) continue;
+        if (c.gidx >= 0) {
+            c.g_re = grad[2 * c.gidx];
+            c.g_im = grad[2 * c.gidx + 1];
+        }
+        u64 ba = base_of(table, c.bases, 0), bb = base_of(table, c.bases, 1);
         double are, aim, bre, bim, vr = 0.0, vi = 0.0;
-        load(c.a, i, &are, &aim);
+        load(c.a, ba, i, &are, &aim);
         switch (c.kind) {
             case R_MEAN:
                 vr = c.g_re / c.n_total;
@@ -1396,7 +1537,7 @@ extern "C" __global__ void coef_reverse(const Target* targets, const Contrib* co
                 break;
             }
             case R_S1X_A: {
-                load(c.b, i, &bre, &bim);
+                load(c.b, bb, i, &bre, &bim);
                 double yr, yi, pr, pi;
                 root_normalise(bre, bim, &yr, &yi);
                 // g * rn(b)
@@ -1406,7 +1547,7 @@ extern "C" __global__ void coef_reverse(const Target* targets, const Contrib* co
                 break;
             }
             case R_S1X_B: {
-                load(c.b, i, &bre, &bim);
+                load(c.b, bb, i, &bre, &bim);
                 double yr, yi, pr, pi;
                 root_normalise(are, aim, &yr, &yi);
                 // conj(g) * rn(a)
@@ -1417,7 +1558,7 @@ extern "C" __global__ void coef_reverse(const Target* targets, const Contrib* co
                 break;
             }
             case R_GA: {
-                load(c.b, i, &bre, &bim);
+                load(c.b, bb, i, &bre, &bim);
                 double pr = c.g_re * bre - c.g_im * bim;
                 double pi = c.g_re * bim + c.g_im * bre;
                 vr = pr / c.n_total;

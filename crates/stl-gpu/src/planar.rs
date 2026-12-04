@@ -16,7 +16,7 @@
 //! whole-level fields on the device (fastest), small tiles bound the device
 //! memory by the maps, the stored moduli and one tile's fields.
 
-use crate::device::{Arg, Gpu};
+use crate::device::{Arg, Gpu, NULL};
 use crate::engine::{Contrib, ForwardItem, Operand, Target, CHUNK, F_MEAN, F_PROD, F_S1X, F_SQ, NONE, R_GA, R_GB, R_MEAN, R_S1X_A, R_S1X_B, R_VAR};
 use cudarc::driver::CudaSlice;
 use num_complex::Complex64;
@@ -308,7 +308,7 @@ impl GpuPlanar {
         for part in items.chunks(65535) {
             let dev = self.gpu.upload(part);
             let buf = self.gpu.zeros::<f64>(part.len() * n_chunks * 3);
-            self.gpu.launch("coef_partial", (n_chunks as u32, part.len() as u32), 256, &[self.gpu.a(&dev), n.into(), CHUNK.into(), 0i32.into(), self.gpu.a(&buf)]);
+            self.gpu.launch("coef_partial", (n_chunks as u32, part.len() as u32), 256, &[self.gpu.a(&dev), NULL, n.into(), CHUNK.into(), 0i32.into(), self.gpu.a(&buf)]);
             let h = self.gpu.download(&buf);
             for k in 0..part.len() {
                 let (mut re, mut im) = (0.0, 0.0);
@@ -339,7 +339,7 @@ impl GpuPlanar {
                 for b in 0..self.batch {
                     for i in self.ranges[n].clone() {
                         let (kind, a, bb) = self.operands(&self.plan()[i]);
-                        items.push(ForwardItem { kind, pad: 0, a: self.operand(&t, None, b, a), b: if kind == F_MEAN || kind == F_SQ { NONE } else { self.operand(&t, None, b, bb) }, mask: 0 });
+                        items.push(ForwardItem { kind, bases: 0, a: self.operand(&t, None, b, a), b: if kind == F_MEAN || kind == F_SQ { NONE } else { self.operand(&t, None, b, bb) }, mask: 0 });
                     }
                 }
                 let sums = self.partial_sums(&items, f.len());
@@ -467,7 +467,7 @@ impl GpuPlanar {
                 targets.push((target, Vec::new()));
                 targets.len() - 1
             });
-            targets[k].1.push(Contrib { kind, pad: 0, a, b, g_re: g.re, g_im: g.im, n_total: norm, mask: 0 });
+            targets[k].1.push(Contrib { kind, bases: 0, a, b, g_re: g.re, g_im: g.im, n_total: norm, mask: 0, gidx: -1 });
         };
         for b in 0..self.batch {
             for i in self.ranges[t.n].clone() {
@@ -502,13 +502,13 @@ impl GpuPlanar {
         for (op, cs) in &targets {
             let start = flat_c.len() as u32;
             flat_c.extend_from_slice(cs);
-            flat_t.push(Target { ptr: op.ptr, im_off: op.im_off, start, end: flat_c.len() as u32 });
+            flat_t.push(Target { ptr: op.ptr, im_off: op.im_off, start, end: flat_c.len() as u32, base: 0, pad: 0 });
         }
         let fl = t.f.len();
         let dc = self.gpu.upload(&flat_c);
         for part in flat_t.chunks(65535) {
             let dt = self.gpu.upload(part);
-            self.gpu.launch("coef_reverse", (fl.div_ceil(256) as u32, part.len() as u32), 256, &[self.gpu.a(&dt), self.gpu.a(&dc), fl.into()]);
+            self.gpu.launch("coef_reverse", (fl.div_ceil(256) as u32, part.len() as u32), 256, &[self.gpu.a(&dt), self.gpu.a(&dc), fl.into(), NULL, NULL]);
         }
     }
 

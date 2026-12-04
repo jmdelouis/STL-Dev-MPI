@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 const SOURCE: &str = concat!(include_str!("kernels.cu"), include_str!("harmonic.cu"), include_str!("planar.cu"), include_str!("disc.cu"), include_str!("nn.cu"), include_str!("lbfgs.cu"));
 
-const KERNELS: [&str; 117] = [
+const KERNELS: [&str; 119] = [
     "disc_terms",
     "disc_terms_rev",
     "ring_thetas",
@@ -46,6 +46,8 @@ const KERNELS: [&str; 117] = [
     "pack_rows",
     "unpack_rows",
     "coef_partial",
+    "dia_cellpos",
+    "dia_adjlist",
     "coef_reverse",
     "kappa_pchip",
     "quad_mean",
