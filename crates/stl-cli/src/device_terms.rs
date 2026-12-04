@@ -392,6 +392,59 @@ mod tests {
         m.iter().map(|v| (v - mean) / s).collect()
     }
 
+    /// Independent members (`--ensemble-loss independent`) on the device
+    /// against the CPU engine: the loss of 2 members is the sum of their
+    /// single-map CPU losses and the gradient the stacked single-map CPU
+    /// gradients, ergodic weights of one map, nside 64, 1 and 3 ranks.
+    #[test]
+    fn independent_members_on_device_match_cpu() {
+        if let Err(e) = Gpu::new(0) {
+            eprintln!("no device, test skipped: {e}");
+            return;
+        }
+        let fx = fixture();
+        let (geo, cfg, plan) = (fx.geometry(), fx.config(), fx.plan());
+        let (target, initial) = (standardise(&fx.f64("target_map")), standardise(&fx.f64("initial_map")));
+        let second: Vec<f64> = initial.iter().enumerate().map(|(p, v)| 0.8 * v + 0.4 * (0.37 * p as f64).sin()).collect();
+        let both = [initial.clone(), second.clone()].concat();
+        for ranks in [1, 3] {
+            run_ranks(ranks, |comm| {
+                let members = 2;
+                let dummy = vec![Complex64::new(0.0, 0.0); plan.len()];
+                // CPU reference: one map at a time.
+                let cpu_probe = Objective::new(&geo, &cfg, &plan, &dummy, 1, 1, comm);
+                let (stats, var) = cpu_probe.statistics_moments(&cpu_probe.slice(&target));
+                let weights = ergodic_weights(&geo, &plan, &var);
+                let mut single = Objective::new(&geo, &cfg, &plan, &stats, 1, 1, comm);
+                single.weights = weights.clone();
+                let (l0, g0) = single.loss_and_grad(&single.slice(&initial));
+                let (l1, g1) = single.loss_and_grad(&single.slice(&second));
+                // Device: both members in one batch.
+                let gpu = Arc::new(Gpu::new(0).unwrap());
+                let mut probe = Objective::new(&geo, &cfg, &plan, &dummy, 1, 1, comm);
+                let opts = GpuOptions { block_rows: 3000, ..Default::default() };
+                let dev = GpuEvaluator::new(GpuEngine::new(gpu.clone(), &geo, &cfg, probe.part.clone(), members, 1, &opts), &plan);
+                probe.set_evaluator(Box::new(dev.share(&plan, 1)));
+                let rows = stats.repeat(members);
+                let mut obj = Objective::with_partition(&geo, &cfg, &plan, &rows, members, 1, comm, probe.dec.clone(), probe.part.clone());
+                obj.weights = weights.clone();
+                obj.set_evaluator(Box::new(dev.share(&plan, members)));
+                let ens = Ensemble { obj: &obj, cross: None, members, target: &stats, scatter: None, independent: true };
+                let mut dobj = DeviceObjective::new(&obj, Some(&ens), dev.share(&plan, members), None, None, None, None, None);
+                let (ld, gd) = dobj.loss_and_grad(&obj.slice(&both), &|_, _| {});
+                let sum = l0 + l1;
+                let n = g0.len();
+                let scale = g0.iter().chain(&g1).fold(0f64, |m, v| m.max(v.abs()));
+                let err = [&g0, &g1].into_iter().enumerate().fold(0f64, |m, (k, gk)| {
+                    (0..n).fold(m, |m, i| m.max((gd[k * n + i] - gk[i]).abs()))
+                }) / scale;
+                eprintln!("{ranks} ranks, rank {}: loss {ld:.15e} vs CPU {sum:.15e} (rel {:.1e}), gradient {err:.1e} of its maximum", comm.rank(), ((ld - sum) / sum).abs());
+                assert!((ld - sum).abs() <= 1e-11 * sum, "loss {ld} vs {sum}");
+                assert!(err <= 1e-10, "gradient {err:e}");
+            });
+        }
+    }
+
     /// The objective on the device against the host terms on the same device
     /// sweeps, every term (ensemble with scatter, level power, marginal,
     /// kappa statistics, kurtosis of kappa), 2 members, nside 64: the kappa
@@ -429,7 +482,7 @@ mod tests {
             obj.weights = ergodic_weights(&geo, &plan, &var).iter().map(|w| w * members as f64).collect();
             obj.set_evaluator(Box::new(dev.share(&plan, members)));
             let sigma2: Vec<f64> = plan.iter().enumerate().map(|(i, c)| (var[i] / geo.pixels(c.native_dg) as f64).max(1e-300)).collect();
-            let ens = Ensemble { obj: &obj, cross: None, members, target: &stats, scatter: Some((1.0, &sigma2)) };
+            let ens = Ensemble { obj: &obj, cross: None, members, target: &stats, scatter: Some((1.0, &sigma2)), independent: false };
             let lp = LevelPower::new(10.0, &target, LevelPower::levels(64, s, s + len, comm), npix, members, comm);
             let mg = Marginal::new(100.0, &target, s, npix, members, comm);
             let tf = Transform::new(&table(), &target, 0.01, 1.3, npix, comm).unwrap();
@@ -442,7 +495,7 @@ mod tests {
             let mut kobj = Objective::with_partition(&geo, &cfg, &kplan, &krows, members, 1, comm, probe.dec.clone(), probe.part.clone());
             kobj.weights = ergodic_weights(&geo, &kplan, &kvar).iter().map(|w| w * members as f64 * 0.1).collect();
             kobj.set_evaluator(Box::new(dev.share(&kplan, members)));
-            let kens = Ensemble { obj: &kobj, cross: None, members, target: &kstats, scatter: None };
+            let kens = Ensemble { obj: &kobj, cross: None, members, target: &kstats, scatter: None, independent: false };
             let ku = Kurtosis::new(1.0, &kt, (0..lp.levels).step_by(2).collect(), npix, members, comm);
             let (x, moved) = (obj.slice(&x), obj.slice(&moved));
 

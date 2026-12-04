@@ -398,6 +398,12 @@ pub fn run_lbfgs_in<C: Comm, S: stl_core::lbfgs::Space>(
 /// the members (unbiased) and `sigma2_i` its ergodic expectation,
 /// `lambda / n sum_i (D_i / sigma2_i - 1)^2`; member k gets the extra
 /// cotangent `4 lambda / n (D_i / sigma2_i - 1) / sigma2_i (S_{k,i} - mean_i) / (B - 1)`.
+///
+/// `independent = true` (`stl-synth --ensemble-loss independent`) compares
+/// every member with the target instead, `loss = sum_m sum_i w_i |S_{m,i} -
+/// T_i|^2` summed over the groups: B independent syntheses run together,
+/// member m's gradient from its own term only (the objective's own loss,
+/// `Objective::loss_cotangent`).  `scatter` must then be `None`.
 pub struct Ensemble<'o, 'a, C: Comm> {
     /// Objective of this group's members (its batch) on the group's ranks.
     pub obj: &'o Objective<'a, C>,
@@ -410,6 +416,9 @@ pub struct Ensemble<'o, 'a, C: Comm> {
     pub target: &'o [Complex64],
     /// `(lambda, sigma2)` of the scatter term (`None`: mean term only).
     pub scatter: Option<(f64, &'o [f64])>,
+    /// One loss per member against the target instead of the loss on the
+    /// mean (`--ensemble-loss independent`).
+    pub independent: bool,
 }
 
 impl<C: Comm> Ensemble<'_, '_, C> {
@@ -457,6 +466,15 @@ impl<C: Comm> Ensemble<'_, '_, C> {
     /// Loss and its cotangent on the statistics `[b, len(plan)]` of this
     /// group's members.
     pub fn loss_cotangent(&self, values: &[Complex64]) -> (f64, Vec<Complex64>) {
+        if self.independent {
+            assert!(self.scatter.is_none(), "the scatter term needs the loss on the mean");
+            let (loss, cotangent) = self.obj.loss_cotangent(values);
+            let mut total = [loss];
+            if let Some(cross) = self.cross {
+                cross.allreduce_sum(&mut total);
+            }
+            return (total[0], cotangent);
+        }
         let n = self.obj.plan.len();
         let mean = self.mean(values);
         let b = self.members as f64;

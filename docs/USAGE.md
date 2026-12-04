@@ -260,6 +260,7 @@ mpirun -np 192 --map-by core --bind-to core stl-synth --target T_gauss_up.npy --
 | `--weights W` | `none` | `none`: sum of squared differences; `ergodic`: reduced chi^2 (below) |
 | `--family-weights F` | 1 | extra factors on whole families, e.g. `S1=10,S2=10` (families `mean`, `var`, `S1`..`S4`) |
 | `--ensemble B` | 1 | synthesise B maps whose mean statistics match the target (§5.4) |
+| `--ensemble-loss M` | `mean` | with `--ensemble B > 1`: `mean` (the loss on the members' mean) or `independent` (B independent syntheses run together, one loss per member against the target; §5.4) |
 | `--groups G` | 1 | split the ranks into G groups, each holding B / G members (MPI; §5.4) |
 | `--scatter-weight X` | 0 | hold the scatter of the members at the ergodic variance (second moment, §5.4) |
 | `--level-power-weight X` | 0 | hold the variance of the pyramid details of every level at the target's (below) |
@@ -442,6 +443,32 @@ iterations); residuals per family S1..S4, var:
 X = 1 gives an ergodic ensemble (members about 1 sigma from the target,
 scatter at the ergodic variance) with the mean still within one sigma of
 the mean; X = 10 holds the scatter exactly but loosens the mean.
+
+Independent members: `--ensemble-loss independent` runs B independent
+syntheses together instead (the batch of the engine, CPU or GPU, and the
+same placement with `--groups`), each member compared with the target:
+
+    loss = sum_m sum_i w_i | S_i(map_m) - S_i(target) |^2
+
+Member m's gradient comes from its own term only, so every member is the
+synthesis it would be alone, up to the optimiser: one L-BFGS runs over all
+the members together (one variable of B maps, shared line search and
+history), so the step lengths and the curvature pairs mix the members and
+the trajectories are not those of B separate runs. With `--weights ergodic`
+the weights are those of one map (each member's reduced chi^2, not
+multiplied by B); `--family-weights` applies as usual. `--scatter-weight`
+is refused in this mode (no mean to scatter around); the kappa statistics
+of `--kappa-table` follow the same mode (one term per member), and the
+per-member terms (level power, marginal, kurtosis, Minkowski) are unchanged
+(their own `1 / B sum_m`). The report records the mode in `ensemble.loss`,
+the final loss in `ensemble.loss_final_independent_term`, and the residuals
+of every member in `ensemble.per_member_in_ergodic_sigma` as above.
+
+```bash
+# 10 independent syntheses on one GPU, one loss per member
+stl-synth --gpu --target T_gauss.npy --weights ergodic --niter 400 \
+    --ensemble 10 --ensemble-loss independent --out indep
+```
 
 Placement: `--groups G` splits the ranks into G groups of consecutive ranks
 (G divides B and the number of ranks). The ranks of a group share the sky

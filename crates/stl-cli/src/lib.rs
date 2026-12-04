@@ -67,6 +67,10 @@ stl-synth --target MAP [options]
                         (families mean, var, S1, S2, S3, S4; default 1)
   --ensemble B          synthesise B maps whose MEAN statistics match the target (loss on the
                         mean over the members; member m starts from seed + m); default 1
+  --ensemble-loss M     with --ensemble B > 1: 'mean' (default, the loss above) or 'independent':
+                        B independent syntheses run together, sum_m sum_i w_i |S_m,i - S_target,i|^2,
+                        member m's gradient from its own term (one L-BFGS over all the members,
+                        shared line search and history); no --scatter-weight
   --groups G            split the ranks into G groups of consecutive ranks, each sharing the
                         sky of B / G members (MPI; G divides B and the number of ranks); default 1
   --scatter-weight X    with --ensemble B > 1, adds X / n sum_i (D_i / sigma_i^2 - 1)^2: the
@@ -226,6 +230,9 @@ pub struct Args {
     /// `--ensemble`: number `B` of ensemble members whose mean statistics
     /// match the target.
     pub ensemble: usize,
+    /// `--ensemble-loss independent`: one loss per member against the
+    /// target instead of the loss on the members' mean.
+    pub ensemble_independent: bool,
     /// `--groups`: groups of consecutive ranks, each holding `B / G` members.
     pub groups: usize,
     /// `--scatter-weight`: factor of the term holding the members' scatter at
@@ -332,6 +339,7 @@ impl Args {
             family_weights: Vec::new(),
             ensemble: 1,
             groups: 1,
+            ensemble_independent: false,
             scatter_weight: 0.0,
             freeze_nside: None,
             level_power_weight: 0.0,
@@ -406,6 +414,13 @@ impl Args {
                 }
                 "--ensemble" => a.ensemble = num(it.next(), k)?.max(1),
                 "--groups" => a.groups = num(it.next(), k)?.max(1),
+                "--ensemble-loss" => {
+                    a.ensemble_independent = match it.next().map(String::as_str) {
+                        Some("mean") => false,
+                        Some("independent") => true,
+                        _ => return Err("--ensemble-loss is 'mean' or 'independent'".into()),
+                    }
+                }
                 "--scatter-weight" => {
                     let v: f64 = it.next().ok_or("--scatter-weight needs a value")?.parse().map_err(|_| "--scatter-weight: not a number")?;
                     if !(v.is_finite() && v >= 0.0) {
@@ -651,6 +666,12 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
     let gcomm: &C = group.as_ref().unwrap_or(comm);
     let local_members = members / groups;
     let first_member = group_id * local_members;
+    if args.ensemble_independent && args.scatter_weight > 0.0 {
+        return Err("--scatter-weight needs --ensemble-loss mean (the scatter around the members' mean)".into());
+    }
+    // Factor of the ergodic weights: B for the loss on the mean of B members
+    // (variance sigma^2 / B), 1 for independent members.
+    let mean_factor = if args.ensemble_independent { 1.0 } else { members as f64 };
 
     let npix = map_len(&args.target)?;
     let nside = nside_of(npix)?;
@@ -811,8 +832,9 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
     }
     if args.ergodic_weights {
         obj.weights = ergodic_weights(&geo, &plan, &target_var);
-        // Reduced chi^2 of the mean of B members (variance sigma^2 / B).
-        obj.weights.iter_mut().for_each(|w| *w *= members as f64);
+        // Reduced chi^2 of the mean of B members (variance sigma^2 / B);
+        // independent members: each member's own reduced chi^2.
+        obj.weights.iter_mut().for_each(|w| *w *= mean_factor);
     }
     for (w, c) in obj.weights.iter_mut().zip(&plan) {
         if let Some(&(_, f)) = args.family_weights.iter().find(|(fam, _)| *fam == c.family) {
@@ -823,7 +845,8 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
     let sigma2: Vec<f64> =
         plan.iter().enumerate().map(|(i, c)| (target_var[i] / geo.pixels(c.native_dg) as f64).max(1e-300)).collect();
     let scatter = (args.scatter_weight > 0.0 && members > 1).then_some((args.scatter_weight, &sigma2[..]));
-    let ens = Ensemble { obj: &obj, cross: cross.as_ref(), members, target: &target_stats, scatter };
+    let independent = args.ensemble_independent;
+    let ens = Ensemble { obj: &obj, cross: cross.as_ref(), members, target: &target_stats, scatter, independent };
     let level_power = (args.level_power_weight > 0.0).then(|| {
         let levels = LevelPower::levels(nside as usize, s, e, gcomm);
         LevelPower::new(args.level_power_weight, &target, levels, npix, members, gcomm)
@@ -871,13 +894,13 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
             }
             // Two reduced chi^2: the families, and the S3 of --kappa-s3-weight.
             let (base, s3) = (ergodic_weights(&geo, &kplan[..kbase], &kvar[..kbase]), ergodic_weights(&geo, &kplan[kbase..], &kvar[kbase..]));
-            let scaled = |w: Vec<f64>, f: f64| w.into_iter().map(move |v| v * members as f64 * f);
+            let scaled = |w: Vec<f64>, f: f64| w.into_iter().map(move |v| v * mean_factor * f);
             k.weights = scaled(base, args.kappa_weight).chain(scaled(s3, args.kappa_s3_weight)).collect();
             Some(k)
         }
         _ => None,
     };
-    let kens = kobj.as_ref().map(|k| Ensemble { obj: k, cross: cross.as_ref(), members, target: &kstats, scatter: None });
+    let kens = kobj.as_ref().map(|k| Ensemble { obj: k, cross: cross.as_ref(), members, target: &kstats, scatter: None, independent });
     // Kurtosis per level (--kurtosis-weight), of kappa = f(g) with --kappa-table;
     // the kurtosis of every level is reported whenever one of them is given.
     let pyramid_levels = LevelPower::levels(nside as usize, s, e, gcomm);
@@ -1136,8 +1159,14 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
     let kfinal = kappa_tf.as_ref().map(|tf| tf.apply(&x).0);
     let (loss_kappa, kappa_report) = match (&kappa_tf, &kens, &kfinal) {
         (Some(tf), Some(ke), Some(kx)) => {
-            let kmean = ke.mean(&ke.obj.statistics(kx));
-            let kloss: f64 = kmean.iter().zip(&kstats).zip(&ke.obj.weights).map(|((a, b), w)| w * (a - b).norm_sqr()).sum();
+            let kvalues = ke.obj.statistics(kx);
+            let kmean = ke.mean(&kvalues);
+            // The loss of the run: on the mean, or summed over independent members.
+            let kloss: f64 = if independent {
+                ke.loss_cotangent(&kvalues).0
+            } else {
+                kmean.iter().zip(&kstats).zip(&ke.obj.weights).map(|((a, b), w)| w * (a - b).norm_sqr()).sum()
+            };
             let mut fams = serde_json::Map::new();
             for fam in &Family::ALL {
                 let z: Vec<f64> = (0..kplan.len())
@@ -1209,7 +1238,10 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
         }
         None => (0.0, serde_json::Value::Null),
     };
-    let final_loss = loss_mean + loss_scatter + loss_levels + loss_kappa + loss_marginal + loss_kurtosis + loss_minkowski;
+    // Independent members: the sum of their own losses against the target.
+    let loss_independent = if independent { ens.loss_cotangent(&final_members).0 } else { 0.0 };
+    let loss_statistics = if independent { loss_independent } else { loss_mean };
+    let final_loss = loss_statistics + loss_scatter + loss_levels + loss_kappa + loss_marginal + loss_kurtosis + loss_minkowski;
     let sigma: Vec<f64> = sigma2.iter().map(|v| v.sqrt()).collect();
     // Residual of the mean per family, in units of its ergodic sigma
     // (sigma / sqrt(B): sigma itself for one map).
@@ -1361,9 +1393,15 @@ pub fn run<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json::Value>, 
             "members": members,
             "groups": groups,
             "ranks_per_group": per_group,
-            "loss": "sum_i w_i |mean over members of S_i - S_target,i|^2 + scatter_weight / n sum_i (D_i / sigma_i^2 - 1)^2",
+            "loss": if independent { "independent" } else { "mean" },
+            "loss_formula": if independent {
+                "sum_m sum_i w_i |S_m,i - S_target,i|^2 (one L-BFGS over all the members)"
+            } else {
+                "sum_i w_i |mean over members of S_i - S_target,i|^2 + scatter_weight / n sum_i (D_i / sigma_i^2 - 1)^2"
+            },
             "scatter_weight": args.scatter_weight,
             "loss_final_mean_term": loss_mean,
+            "loss_final_independent_term": if independent { serde_json::json!(loss_independent) } else { serde_json::Value::Null },
             "loss_final_scatter_term": loss_scatter,
             "member_files": synthesis_files,
             "per_member_in_ergodic_sigma": members_report,
