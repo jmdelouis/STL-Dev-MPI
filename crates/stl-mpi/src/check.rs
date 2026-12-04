@@ -249,8 +249,12 @@ mod gpu {
         engine.load(ex, &x);
         let (values, _) = engine.forward(ex, plan, false);
         let mg = engine.reverse(ex, plan, gradient);
-        let maps_gradient: Vec<Vec<f64>> = mg.iter().enumerate().map(|(d, g)| owned_of(&part, d, &gpu.download(g))).collect();
-        let g0 = gpu.download(&engine.analysis_vjp(ex, mg));
+        // The engine's fields are reals (floats with `opts.real32`).
+        let rg = engine.gpu.clone();
+        let rows = batch * channels;
+        let maps_gradient: Vec<Vec<f64>> =
+            mg.iter().enumerate().map(|(d, g)| owned_of(&part, d, &rg.download_real(g, rows * part.layouts[d].len()))).collect();
+        let g0 = rg.download_real(&engine.analysis_vjp(ex, mg), rows * part.layouts[0].len());
         let bands = engine.bands(ex, g0);
         let bands = bands.iter().enumerate().map(|(d, g)| owned_of(&part, d, g)).collect();
         RankResult { values, owned, maps_gradient, bands, held, halo }

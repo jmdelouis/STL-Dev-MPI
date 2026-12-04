@@ -64,6 +64,44 @@ fn ranks_agree_with_fixtures_and_each_other() {
     }
 }
 
+/// Fields in float (`real32`) on 1, 2 and 4 ranks (the halo and ghost
+/// exchanges through the host in doubles): the statistics within 1e-5 of
+/// the fixtures relative to their largest value, and the ranks
+/// within 1e-5 of one rank (relative to the largest value), gradients too.
+#[test]
+fn float_fields_on_several_ranks() {
+    if !have_device() {
+        return;
+    }
+    let rel = |a: &[f64], b: &[f64]| {
+        let scale = b.iter().fold(0f64, |m, v| m.max(v.abs())).max(1e-300);
+        a.iter().zip(b).fold(0f64, |m, (x, y)| m.max((x - y).abs())) / scale
+    };
+    let flat = |v: &[Complex64]| v.iter().flat_map(|c| [c.re, c.im]).collect::<Vec<f64>>();
+    for fx in fixtures() {
+        let mut reference: Option<Assembled> = None;
+        for size in [1usize, 2, 4] {
+            let opts = GpuOptions { real32: true, ..Default::default() };
+            let a = run(&fx, size, None, &opts);
+            let stats = rel(&flat(&a.values), &flat(&fx.complex("values")));
+            let grad = (0..a.maps_gradient.len())
+                .map(|d| rel(&a.maps_gradient[d], &fx.f64(&format!("maps_gradient{d}"))))
+                .fold(0f64, f64::max);
+            let ranks = reference.as_ref().map(|r| {
+                let mut m = rel(&flat(&a.values), &flat(&r.values));
+                for (x, y) in a.maps_gradient.iter().zip(&r.maps_gradient) {
+                    m = m.max(rel(x, y));
+                }
+                m
+            });
+            eprintln!("{} f32 P={size}: statistics {stats:.1e}, gradients {grad:.1e} (relative to max), vs P=1 {ranks:?}", fx.name());
+            assert!(stats <= 1e-5 && grad <= 1e-4, "{} f32 with {size} ranks", fx.name());
+            assert!(ranks.is_none_or(|m| m <= 1e-5), "{} f32: {size} ranks vs 1", fx.name());
+            reference.get_or_insert(a);
+        }
+    }
+}
+
 #[test]
 fn misaligned_ranges() {
     if !have_device() {
