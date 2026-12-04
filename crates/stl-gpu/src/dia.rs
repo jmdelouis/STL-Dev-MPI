@@ -155,6 +155,8 @@ fn coefficients(
     let n_rings = 4 * s.nside as usize;
     let thetas = gpu.zeros::<f64>(n_rings);
     gpu.launch1("ring_thetas", n_rings, &[s.nside.into(), gpu.a(&thetas)]);
+    // Float coefficients are packed from the dense doubles, refreshes too.
+    let (packed, packed_dense) = if gpu.real_bytes != 8 { (None, packed) } else { (packed, None) };
     let out = gpu.zeros::<f64>(packed.map_or(diag.d, |p| p.1) * s.g * 2 * k);
     let mask = gpu.zeros::<u32>(if packed.is_some() { 0 } else { 3 * k });
     let errors = gpu.zeros::<u32>(1);
@@ -196,12 +198,20 @@ fn coefficients(
         lap("DIA packed coefficients");
         return (out, None, misses);
     }
+    if let Some((pmask, n_slots)) = packed_dense {
+        // Float coefficients: packed from the dense doubles with the masks
+        // of the previous build (the same values as that build).
+        let coef = gpu.rzeros(n_slots * k * s.g * 2);
+        gpu.launch1("dia_pack", k, &[gpu.a(&out), k.into(), (s.g as i32).into(), (diag.d as i32).into(), gpu.a(pmask), gpu.a(&coef)]);
+        lap("DIA packed (float)");
+        return (coef, None, misses);
+    }
     let dense = out;
     lap("DIA dense coefficients");
     let slots = gpu.zeros::<u32>(1);
     gpu.launch1("dia_slots", k, &[gpu.a(&mask), k.into(), gpu.a(&slots)]);
     let n_slots = gpu.download(&slots)[0] as usize;
-    let coef = gpu.zeros::<f64>(n_slots * k * s.g * 2);
+    let coef = gpu.rzeros(n_slots * k * s.g * 2);
     gpu.launch1(
         "dia_pack",
         k,
@@ -393,8 +403,8 @@ impl DiaGeometry {
 
     /// The coefficients on all diagonals, `[D, K, G, 2]` (host, for tests).
     pub fn dense(&self, gpu: &Gpu) -> Vec<f64> {
-        let (packed, mask) = (gpu.download(self.coef.as_ref().expect("stripped geometry")), gpu.download(&self.mask));
         let row = self.g * 2;
+        let (packed, mask) = (gpu.download_real(self.coef.as_ref().expect("stripped geometry"), self.slots * self.k * row), gpu.download(&self.mask));
         let mut out = vec![0f64; self.d * self.k * row];
         for k in 0..self.k {
             let mut s = 0;
@@ -502,7 +512,7 @@ impl DiaGeometry {
         accumulate: bool,
     ) {
         let rg2 = rows_in * self.g * 2;
-        let gt = gpu.zeros::<f64>(n * rg2);
+        let gt = gpu.rzeros(n * rg2);
         gpu.launch1("dia_gin_t", n * rg2, &[gin, gin_stride.into(), (rg2 as i32).into(), n.into(), gpu.a(&gt)]);
         let lpc = lanes();
         gpu.launch1(

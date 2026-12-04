@@ -152,6 +152,10 @@ stl-synth --target MAP [options]
                         the reverse one) or 'recompute' (per block in the reverse sweep, as the CPU
                         engine; ~3 L doubles less per pixel and map), or 'auto': keep when it takes
                         at most half of the free device memory; default STL_GPU_FIELDS, else auto
+  --precision P         with --gpu: 'f64' (default) or 'f32': the fields of the device engine (maps,
+                        wavelet fields, moduli, their cotangents, DIA coefficients) in float; the
+                        coefficient sums, the loss, the gradient handed to L-BFGS and L-BFGS stay
+                        double (docs/gpu.md)
   --gpu-terms T         where the objective's terms run with --gpu: 'device' (default: the members'
                         maps go to the device once per evaluation; level power, marginal, kappa
                         transform, kurtosis and the gradient sums run there; one rank per group,
@@ -312,6 +316,8 @@ pub struct Args {
     pub gpu_fields: Option<String>,
     /// `--gpu-terms host`: the objective's terms on the host.
     pub gpu_terms_host: bool,
+    /// `--precision f32`: the device engine's fields in float.
+    pub precision_f32: bool,
 }
 
 impl Args {
@@ -370,6 +376,7 @@ impl Args {
             geometry_cache: None,
             gpu_conv: None,
             gpu_fields: None,
+            precision_f32: false,
             gpu_terms_host: false,
         };
         let mut it = argv.iter();
@@ -510,6 +517,13 @@ impl Args {
                         _ => return Err("--gpu-conv is 'stencils' or 'dia'".into()),
                     }
                 }
+                "--precision" => {
+                    a.precision_f32 = match it.next().map(String::as_str) {
+                        Some("f64") => false,
+                        Some("f32") => true,
+                        _ => return Err("--precision is 'f64' or 'f32'".into()),
+                    }
+                }
                 "--gpu-fields" => {
                     a.gpu_fields = match it.next().map(String::as_str) {
                         Some(v @ ("auto" | "keep" | "recompute")) => Some(v.to_string()),
@@ -541,6 +555,9 @@ impl Args {
         }
         if a.gpu && !cfg!(feature = "gpu") {
             return Err("--gpu: built without the feature gpu".into());
+        }
+        if a.precision_f32 && !a.gpu {
+            return Err("--precision f32: the device engine only (--gpu)".into());
         }
         if a.lbfgs == "device" && (!a.gpu || a.precondition.is_some()) {
             return Err("--lbfgs device: needs --gpu, without --precondition".into());
@@ -1584,7 +1601,15 @@ mod gpu {
         };
         let host_cache_bytes = if host { stl_gpu::host_cache_budget() } else { 0 };
         let host_calibrate = args.geometry_cache.as_deref() == Some("auto");
-        let mut opts = GpuOptions { block_rows: args.gpu_block_rows, cache, host_cache_bytes, host_calibrate, reserve_bytes, ..Default::default() };
+        let mut opts = GpuOptions {
+            block_rows: args.gpu_block_rows,
+            cache,
+            host_cache_bytes,
+            host_calibrate,
+            reserve_bytes,
+            real32: args.precision_f32,
+            ..Default::default()
+        };
         if let Some(c) = &args.gpu_conv {
             opts.conv = ConvForm::parse(c).ok_or("--gpu-conv: unknown form")?;
         }
@@ -1607,6 +1632,7 @@ mod gpu {
             "geometry_cache": engine.geometry_cache().0.name(),
             "conv_form": engine.conv_form().name(),
             "fields": engine.field_store().name(),
+            "precision": if engine.real_bytes() == 4 { "f32" } else { "f64" },
             "field_bytes_estimate": engine.memory_parts().0,
             "decimation_rows_bytes": engine.memory_parts().1,
             "geometry_cache_budget_bytes": engine.geometry_cache().1,

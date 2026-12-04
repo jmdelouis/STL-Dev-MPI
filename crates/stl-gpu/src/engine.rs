@@ -234,6 +234,11 @@ pub struct GpuOptions {
     /// Device bytes left to others (L-BFGS on the device): taken off the
     /// free memory the field store, the blocks and the cache are sized from.
     pub reserve_bytes: usize,
+    /// Fields of the engine in `float` (`--precision f32`): maps, wavelet
+    /// fields, moduli, their cotangents and the DIA coefficients; the
+    /// coefficient sums, the cotangents of the coefficients and the map
+    /// and gradient at the engine's edges stay double.
+    pub real32: bool,
 }
 
 impl Default for GpuOptions {
@@ -254,6 +259,7 @@ impl Default for GpuOptions {
             host_calibrate: false,
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             reserve_bytes: 0,
+            real32: false,
         }
     }
 }
@@ -613,6 +619,12 @@ pub struct GpuEngine<'a> {
     /// Coefficient lists built once per (level, block, content hash).
     fwd_lists: HashMap<(usize, usize, u64), ForwardLists>,
     rev_lists: HashMap<(usize, usize, u64), ReverseLists>,
+    /// The device as given (`gpu` is its `float` view with `real32`): what
+    /// the evaluators hand out, for buffers of doubles.
+    base: Arc<Gpu>,
+    /// With `real32`, the level-0 map of the last load in doubles (given
+    /// back by [`take_map`](Self::take_map)).
+    x64: Option<CudaSlice<f64>>,
 }
 
 impl<'a> GpuEngine<'a> {
@@ -631,6 +643,9 @@ impl<'a> GpuEngine<'a> {
     ) -> Self {
         let levels = cfg.levels();
         assert_eq!(part.layouts.len(), levels);
+        let base = gpu.clone();
+        let gpu = if opts.real32 { gpu.real32().expect("float kernels") } else { gpu };
+        let rb = gpu.real_bytes;
         let (l, p) = (geo.l, geo.kernel_sz * geo.kernel_sz);
         let bc = batch * channels;
         let held: Vec<usize> = part.layouts.iter().map(|x| x.len()).collect();
@@ -641,12 +656,12 @@ impl<'a> GpuEngine<'a> {
         let csr_bytes: usize =
             held[..levels - 1].iter().sum::<usize>() * 200 + held.iter().sum::<usize>() * 32 + (512 << 20);
         let fields = match opts.fields {
-            FieldStore::Auto if Self::field_doubles(&held, bc, l, FieldStore::Keep) * 8 + csr_bytes <= free / 2 => FieldStore::Keep,
+            FieldStore::Auto if Self::field_doubles(&held, bc, l, FieldStore::Keep) * rb + csr_bytes <= free / 2 => FieldStore::Keep,
             FieldStore::Auto => FieldStore::Recompute,
             f => f,
         };
         let field_doubles = Self::field_doubles(&held, bc, l, fields);
-        let fixed = field_doubles * 8 + csr_bytes;
+        let fixed = field_doubles * rb + csr_bytes;
         let avail = free.saturating_sub(fixed);
         let diag = (opts.conv == ConvForm::Dia).then(|| {
             let d = stl_core::dia::Diagonals::observed(&[8, 16, 32], geo.kernel_sz, l, geo.gauge);
@@ -703,7 +718,7 @@ impl<'a> GpuEngine<'a> {
             opts.cache_bytes
         } else {
             let (free_now, _) = gpu.memory();
-            free_now.saturating_sub(field_doubles * 8 + largest * per_row + (512 << 20) + opts.reserve_bytes) * 4 / 5
+            free_now.saturating_sub(field_doubles * rb + largest * per_row + (512 << 20) + opts.reserve_bytes) * 4 / 5
         };
         let cache_mode = match opts.cache {
             GeometryCache::Auto if whole_total <= cache_bytes => GeometryCache::Full,
@@ -745,7 +760,7 @@ impl<'a> GpuEngine<'a> {
             maps: Vec::new(),
             m: BTreeMap::new(),
             fields,
-            field_bytes: field_doubles * 8,
+            field_bytes: field_doubles * rb,
             absz: Vec::new(),
             z: Vec::new(),
             timers,
@@ -756,6 +771,8 @@ impl<'a> GpuEngine<'a> {
             masks: None,
             fwd_lists: HashMap::new(),
             rev_lists: HashMap::new(),
+            base,
+            x64: None,
         }
     }
 
@@ -893,18 +910,18 @@ impl<'a> GpuEngine<'a> {
         if ex.trivial() {
             return;
         }
-        let mut h = self.gpu.download(f);
+        let mut h = self.gpu.download_real(f, rows * self.held(level));
         ex.halo(level, &mut h, rows);
-        self.gpu.copy_in(&h, f);
+        self.gpu.copy_in_real(&h, f);
     }
 
     fn reduce_ghosts(&self, ex: &dyn Exchange, level: usize, f: &mut CudaSlice<f64>, rows: usize) {
         if ex.trivial() {
             return;
         }
-        let mut h = self.gpu.download(f);
+        let mut h = self.gpu.download_real(f, rows * self.held(level));
         ex.reduce_ghosts(level, &mut h, rows);
-        self.gpu.copy_in(&h, f);
+        self.gpu.copy_in_real(&h, f);
     }
 
     // -- geometry -------------------------------------------------------------------
@@ -1123,9 +1140,14 @@ impl<'a> GpuEngine<'a> {
     /// maps are streamed through the engine one after the other).
     pub fn load(&mut self, ex: &dyn Exchange, x: &[f64]) {
         let started = Instant::now();
+        if self.gpu.real_bytes != 8 {
+            let x0 = self.base.upload(x);
+            self.tick("gpu_load", started);
+            return self.load_device(ex, x0);
+        }
         let x0 = match self.maps.first_mut() {
             Some(m0) if m0.len() == x.len() => {
-                let mut m0 = std::mem::replace(m0, self.gpu.zeros::<f64>(0));
+                let mut m0 = std::mem::replace(m0, self.gpu.rzeros(0));
                 self.gpu.copy_in(x, &mut m0);
                 m0
             }
@@ -1141,17 +1163,23 @@ impl<'a> GpuEngine<'a> {
         let started = Instant::now();
         let bc = self.batch * self.channels;
         assert_eq!(x0.len(), bc * self.held(0));
+        if self.gpu.real_bytes != 8 {
+            // The engine's map in reals, the doubles kept for take_map.
+            let r = self.gpu.to_real(&x0, x0.len());
+            self.x64 = Some(x0);
+            x0 = r;
+        }
         self.halo(ex, 0, &mut x0, bc);
         let mut old = std::mem::replace(&mut self.maps, vec![x0]);
         for d in 0..self.levels() - 1 {
             let len = bc * self.held(d + 1);
             let mut next = match old.get_mut(d + 1) {
-                Some(v) if v.len() == len => {
-                    let mut v = std::mem::replace(v, self.gpu.zeros::<f64>(0));
+                Some(v) if v.len() == self.gpu.rlen(len) => {
+                    let mut v = std::mem::replace(v, self.gpu.rzeros(0));
                     self.gpu.clear(&mut v);
                     v
                 }
-                _ => self.gpu.zeros::<f64>(len),
+                _ => self.gpu.rzeros(len),
             };
             self.down[d].apply(
                 &self.gpu,
@@ -1180,12 +1208,12 @@ impl<'a> GpuEngine<'a> {
         for (d, m) in maps.iter().enumerate() {
             assert_eq!(m.len(), bc * self.held(d), "map length of level {d}");
             let mut v = match old.get_mut(d) {
-                Some(v) if v.len() == m.len() => {
-                    let mut v = std::mem::replace(v, self.gpu.zeros::<f64>(0));
-                    self.gpu.copy_in(m, &mut v);
+                Some(v) if v.len() == self.gpu.rlen(m.len()) => {
+                    let mut v = std::mem::replace(v, self.gpu.rzeros(0));
+                    self.gpu.copy_in_real(m, &mut v);
                     v
                 }
-                _ => self.gpu.upload(m),
+                _ => self.gpu.upload_real(m),
             };
             self.halo(ex, d, &mut v, bc);
             self.maps.push(v);
@@ -1196,17 +1224,26 @@ impl<'a> GpuEngine<'a> {
     /// The level-0 map of the last load, taken from the engine (a later
     /// sweep needs a new load).
     pub fn take_map(&mut self) -> CudaSlice<f64> {
-        std::mem::replace(&mut self.maps[0], self.gpu.zeros::<f64>(0))
+        let m0 = std::mem::replace(&mut self.maps[0], self.gpu.rzeros(0));
+        match self.x64.take() {
+            Some(x) => x,
+            None => m0,
+        }
     }
 
     /// `maps[n]` on the host.
     pub fn map_host(&self, n: usize) -> Vec<f64> {
-        self.gpu.download(&self.maps[n])
+        self.gpu.download_real(&self.maps[n], self.batch * self.channels * self.held(n))
     }
 
     /// The stored moduli `m[d][n]` on the host.
     pub fn m_host(&self, d: usize, n: usize) -> Vec<f64> {
-        self.gpu.download(&self.m[&(d, n)])
+        self.gpu.download_real(&self.m[&(d, n)], self.batch * self.channels * self.geo.l * self.held(n))
+    }
+
+    /// Bytes of a real of the fields: 8, or 4 with `real32`.
+    pub fn real_bytes(&self) -> usize {
+        self.gpu.real_bytes
     }
 
     /// Host copy of what the reverse sweep reads of the last forward sweep:
@@ -1302,7 +1339,7 @@ impl<'a> GpuEngine<'a> {
         which
             .iter()
             .map(|&d| {
-                let out = self.gpu.zeros::<f64>(bc * l * l * 2 * blk.len);
+                let out = self.gpu.rzeros(bc * l * l * 2 * blk.len);
                 let (x, stride, xmap) = if d == n { own.expect("|z_n| of the block") } else { (self.gpu.a(&self.m[&(d, n)]), ln, NULL) };
                 self.conv_forward(geom, n, b, x, xmap, stride, bc * l, blk.f0, blk.len, NULL, self.gpu.a(&out), blk.len);
                 (d, out)
@@ -1326,7 +1363,7 @@ impl<'a> GpuEngine<'a> {
             t.own_pos0 + (blk.start - t.owned.0) as usize
         };
         let ln = self.held(n);
-        let f64s = std::mem::size_of::<f64>() as u64;
+        let f64s = self.gpu.real_bytes as u64;
         let z_op = |cc: usize, li: usize| {
             (Operand { ptr: ((((bi * ch + cc) * l + li) * 2 * z.stride + z.pos) as u64) * f64s, im_off: z.stride as i64 }, z.base)
         };
@@ -1446,15 +1483,15 @@ impl<'a> GpuEngine<'a> {
         let mut second = vec![0.0; if moments { self.batch * k_count * np } else { 0 }];
         // Level fields.
         if keep && self.z.len() != levels {
-            self.z = (0..levels).map(|n| self.gpu.zeros::<f64>(rows * 2 * self.held(n))).collect();
+            self.z = (0..levels).map(|n| self.gpu.rzeros(rows * 2 * self.held(n))).collect();
         }
         if moduli && self.absz.len() != levels {
-            self.absz = (0..levels).map(|n| self.gpu.zeros::<f64>(if keep { rows * self.held(n) } else { 0 })).collect();
+            self.absz = (0..levels).map(|n| self.gpu.rzeros(if keep { rows * self.held(n) } else { 0 })).collect();
         }
         if moduli && self.m.is_empty() {
             for d in 0..levels {
                 for n in d + 1..levels {
-                    let f = self.gpu.zeros::<f64>(rows * self.held(n));
+                    let f = self.gpu.rzeros(rows * self.held(n));
                     self.m.insert((d, n), f);
                 }
             }
@@ -1464,7 +1501,7 @@ impl<'a> GpuEngine<'a> {
             let idx: Vec<usize> = groups.get(&n).cloned().unwrap_or_default();
             let which = self.branch_levels(plan, &idx);
             if moduli && !keep {
-                self.absz[n] = self.gpu.zeros::<f64>(rows * ln);
+                self.absz[n] = self.gpu.rzeros(rows * ln);
             }
             for b in 0..self.topo.levels[n].blocks.len() {
                 let geom = self.take_geometry(n, b);
@@ -1475,7 +1512,7 @@ impl<'a> GpuEngine<'a> {
                 let t = Instant::now();
                 // z_n on the block's convolution rows: in the level field
                 // (`Keep`) or the block's own.
-                let own_z = (!keep).then(|| self.gpu.zeros::<f64>(rows * 2 * na1));
+                let own_z = (!keep).then(|| self.gpu.rzeros(rows * 2 * na1));
                 let (z_rows, z_stride, z_pos, zf) = match &own_z {
                     Some(z) => (self.gpu.a(z), na1, NULL, Field { ptr: self.gpu.ptr(z), stride: na1, pos: f0, base: BaseIds::Z }),
                     None => (
@@ -1564,7 +1601,7 @@ impl<'a> GpuEngine<'a> {
                 continue;
             }
             let t = Instant::now();
-            let mut a = std::mem::replace(&mut self.absz[n], self.gpu.zeros::<f64>(0));
+            let mut a = std::mem::replace(&mut self.absz[n], self.gpu.rzeros(0));
             self.halo(ex, n, &mut a, rows);
             self.absz[n] = a;
             for n2 in n + 1..levels {
@@ -1585,7 +1622,7 @@ impl<'a> GpuEngine<'a> {
             }
             self.tick("gpu_forward_decimation", t);
             if !keep {
-                self.absz[n] = self.gpu.zeros::<f64>(0);
+                self.absz[n] = self.gpu.rzeros(0);
             }
         }
         let mut flat: Vec<f64> = values.iter().flat_map(|v| [v.re, v.im]).collect();
@@ -1663,10 +1700,10 @@ impl<'a> GpuEngine<'a> {
         let mut gm: BTreeMap<(usize, usize), CudaSlice<f64>> = BTreeMap::new();
         for d in 0..if moduli { levels } else { 0 } {
             for n in d + 1..levels {
-                gm.insert((d, n), self.gpu.zeros::<f64>(rows * self.held(n)));
+                gm.insert((d, n), self.gpu.rzeros(rows * self.held(n)));
             }
         }
-        let mut mg: Vec<CudaSlice<f64>> = (0..levels).map(|n| self.gpu.zeros::<f64>(bc * self.held(n))).collect();
+        let mut mg: Vec<CudaSlice<f64>> = (0..levels).map(|n| self.gpu.rzeros(bc * self.held(n))).collect();
         let grad_flat: Vec<f64> = gradient.iter().flat_map(|g| [g.re, g.im]).collect();
         let grad_dev = self.gpu.upload(&grad_flat);
         for n in (0..levels).rev() {
@@ -1694,10 +1731,10 @@ impl<'a> GpuEngine<'a> {
                 let (own_z, own_absz) = if keep {
                     (None, None)
                 } else {
-                    let z = self.gpu.zeros::<f64>(rows * 2 * na1);
+                    let z = self.gpu.rzeros(rows * 2 * na1);
                     self.conv_forward(&geom, n, b, self.gpu.a(&self.maps[n]), NULL, ln, bc, 0, na1, NULL, self.gpu.a(&z), na1);
                     let a = moduli.then(|| {
-                        let a = self.gpu.zeros::<f64>(rows * na1);
+                        let a = self.gpu.rzeros(rows * na1);
                         self.gpu.launch1(
                             "modulus_at",
                             na1 * rows,
@@ -1730,7 +1767,7 @@ impl<'a> GpuEngine<'a> {
                 let branch = self.branches(n, b, &geom, &which, own);
                 self.tick("gpu_reverse_conv", t);
                 let t = Instant::now();
-                let gz = self.gpu.zeros::<f64>(rows * 2 * na1);
+                let gz = self.gpu.rzeros(rows * 2 * na1);
                 let mut gbranch: BTreeMap<usize, CudaSlice<f64>> = BTreeMap::new();
                 let mut gmod: BTreeMap<usize, CudaSlice<f64>> = BTreeMap::new();
                 // The cotangent buffers of the second wavelets and moduli.
@@ -1745,10 +1782,10 @@ impl<'a> GpuEngine<'a> {
                     .into_iter()
                     .flatten()
                     {
-                        gbranch.entry(d).or_insert_with(|| self.gpu.zeros::<f64>(rows * l * 2 * nf));
+                        gbranch.entry(d).or_insert_with(|| self.gpu.rzeros(rows * l * 2 * nf));
                     }
                     if c.family == Family::S4 && self.cfg.fewer {
-                        gmod.entry(dg[c.j1.unwrap()]).or_insert_with(|| self.gpu.zeros::<f64>(rows * na1));
+                        gmod.entry(dg[c.j1.unwrap()]).or_insert_with(|| self.gpu.rzeros(rows * na1));
                     }
                 }
                 // Targets of the coefficient cotangents, contributions in plan
@@ -1765,7 +1802,7 @@ impl<'a> GpuEngine<'a> {
                 if !self.rev_lists.contains_key(&key) {
                     let mut targets: Vec<(u32, u64, i64, Vec<Contrib>)> = Vec::new();
                     let mut index: HashMap<(u32, u64), usize> = HashMap::new();
-                    let f64s = std::mem::size_of::<f64>() as u64;
+                    let f64s = self.gpu.real_bytes as u64;
                     let ch = self.channels;
                     let ids = BaseIds { levels };
                     for &i in &idx {
@@ -1877,7 +1914,7 @@ impl<'a> GpuEngine<'a> {
                 // Second-wavelet cotangents -> modulus cotangents on a1 (the
                 // levels of `which`: dmap is set).
                 for (&d, g) in &gbranch {
-                    let slot = gmod.entry(d).or_insert_with(|| self.gpu.zeros::<f64>(rows * na1));
+                    let slot = gmod.entry(d).or_insert_with(|| self.gpu.rzeros(rows * na1));
                     self.conv_adjoint(&geom, n, b, self.gpu.a(g), nf, rows, blk.f0, nf, self.gpu.a(&self.dmap), self.gpu.a(slot), na1);
                 }
                 drop(gbranch);
@@ -1927,7 +1964,7 @@ impl<'a> GpuEngine<'a> {
                 // transposed decimation on its cells.
                 if let Some(coarse) = &chain {
                     let off = (blk.start - self.topo.levels[n].owned.0) as usize;
-                    let cb = self.gpu.zeros::<f64>(rows * nf);
+                    let cb = self.gpu.rzeros(rows * nf);
                     self.up[n].apply_rows(&self.gpu, off, nf, self.gpu.a(coarse), self.held(n + 1), rows, self.gpu.a(&cb), nf, 0, false);
                     self.gpu.launch1(
                         "modvjp_add",
@@ -1983,7 +2020,7 @@ impl<'a> GpuEngine<'a> {
         let mut cur = self.gpu.copy(&gm[&(n, top)]);
         for lev in (n + 1..top).rev() {
             let llev = self.held(lev);
-            let mut t = self.gpu.zeros::<f64>(rows * llev);
+            let mut t = self.gpu.rzeros(rows * llev);
             let p0 = self.topo.levels[lev].own_pos0;
             self.up[lev].apply(&self.gpu, self.gpu.a(&cur), self.held(lev + 1), rows, self.gpu.a(&t), llev, p0, false);
             let own = self.topo.levels[lev].owned_len();
@@ -2097,7 +2134,7 @@ impl<'a> GpuEvaluator<'a> {
 
     /// The engine's device.
     pub fn gpu(&self) -> Arc<Gpu> {
-        self.engine.borrow().gpu.clone()
+        self.engine.borrow().base.clone()
     }
 
     /// [`Evaluator::forward`] of maps already on the device (`[B, C, |layout
@@ -2117,7 +2154,12 @@ impl<'a> GpuEvaluator<'a> {
         let mut e = self.engine.borrow_mut();
         assert_eq!(e.holder, self.id, "gradient without the forward sweep of this evaluator");
         let mg = e.reverse(ex, &self.plan, cotangent);
-        e.analysis_vjp(ex, mg)
+        let g0 = e.analysis_vjp(ex, mg);
+        if e.gpu.real_bytes == 8 {
+            return g0;
+        }
+        let n = e.batch * e.channels * e.held(0);
+        e.gpu.from_real(&g0, n)
     }
 
     /// The level-0 map of this evaluator's last forward sweep, back from the
@@ -2144,7 +2186,8 @@ impl Evaluator for GpuEvaluator<'_> {
         let mg = e.reverse(ex, &self.plan, cotangent);
         let g0 = e.analysis_vjp(ex, mg);
         let started = Instant::now();
-        let out = e.gpu.download(&g0);
+        let n = e.batch * e.channels * e.held(0);
+        let out = e.gpu.download_real(&g0, n);
         e.tick("gpu_download", started);
         out
     }
