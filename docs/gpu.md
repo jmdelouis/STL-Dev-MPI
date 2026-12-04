@@ -3,8 +3,9 @@
 The statistics and gradients of `stl_core::engine::LocalEngine` on CUDA
 devices, one device per MPI rank, with the same decomposition, halo and
 ghost exchanges, distributed objective, L-BFGS and command line as the CPU
-engine (`stl-synth --gpu`). Everything stays `f64` and is validated against
-the STL-Dev fixtures with the CPU tolerances.
+engine (`stl-synth --gpu`). Everything is `f64` by default and validated
+against the STL-Dev fixtures with the CPU tolerances; `--precision f32`
+keeps the engine's fields in `float` (§2.6e).
 
 ## 1. Hardware it was built and measured on
 
@@ -265,6 +266,99 @@ history of m pairs).
   not charged to L-BFGS); `host_lbfgs` is the rest of the run, now the
   device's vector kernels and the reductions' round trips.
 
+### 2.6d Device utilisation: coefficient lists, DIA tables, memory pool
+
+Profiled with nsys on the A100 (CosmoGrid shell 10, nside 64 and 128,
+`--ensemble` 1, 10, 100, ergodic weights; §5.5), an evaluation of 100
+maps spent half its time outside kernels: the host built the lists of
+the coefficient sums and cotangents of every block (about 19 % of the
+run, with the device waiting at the phase synchronisations), and
+`cuMemAllocAsync` took about a third of the run, the stream-ordered pool
+handing its memory back to the device at every synchronisation and
+mapping it again at the next allocation. Then:
+
+- **Memory pool** (`Gpu::new`): the release threshold of the device's
+  default pool is set to its maximum, so the buffers of a sweep are
+  reallocated from memory the pool keeps (`STL_GPU_POOL_KEEP=0`: the
+  driver's default). `Gpu::memory` counts what the pool keeps without a
+  buffer in it as free, so the budgets (fields, blocks, geometry cache,
+  `--lbfgs auto`, the ensemble and disc engines) are unchanged; the
+  reported peak is the pool's high-water mark.
+- **Coefficient lists built once**: `coef_partial` and `coef_reverse`
+  read their operands and targets as offsets from a table of base
+  addresses (`BaseIds`: the level's z, |z| and their cotangents, the maps,
+  stored moduli, second wavelets and their cotangents, the map
+  cotangents), uploaded per block, and `coef_reverse` reads the
+  cotangents from the gradient on the device. A block's lists depend on
+  the plan, the batch, the sizes and the masks only: they are built at
+  the first evaluation and kept on the device (at most 256 of each
+  kind, keyed by a hash of what they depend on).
+- **DIA index tables** (`STL_DIA_TABLES`, default 1): built with the
+  geometry, the grid position read by every used diagonal of a row
+  (`dia_cellpos`, 4 bytes per used diagonal, read by `dia_fwd` instead of
+  the face arithmetic and the grid search) and, per reached cell, the
+  (row, slot) entries it gathers in the order of the window offsets
+  (`dia_adjlist`, 8 bytes per used diagonal).
+- **DIA adjoint in two passes** (`STL_DIA_ADJ`, default two passes;
+  `gather`: the single kernel): every row first contracts its
+  cotangents with the coefficients of each of its used diagonals once
+  (`dia_adj_u`), then every reached cell sums those products
+  (`dia_adj_gather`); the single gather re-read the `G 2` cotangents of a
+  row for each of the ~44 cells it reaches, about 8 times the data of the
+  forward sweep. The products are held for chunks of input rows within
+  `STL_DIA_U_MB` (default 1024 MB).
+
+The sums are the same, in the same order: with `STL_DIA_LANES=1` (one
+lane per cell, the CPU order) the tables and the two passes give losses
+identical to the bit to the former kernels over 15 L-BFGS iterations;
+with the default 4 lanes a lane takes every fourth entry of the cell's
+list where it took every fourth window offset, so trajectories part from
+earlier runs at rounding level. The two passes and the single gather are
+identical to the bit.
+
+### 2.6e Precision (`--precision f32`)
+
+`--precision f32` (`GpuOptions::real32`) stores the engine's fields in
+`float`: the maps of every level, `z_n`, `|z_n|`, the stored moduli, the
+second wavelets, all their cotangents and the packed DIA coefficients.
+The kernels are compiled a second time by NVRTC with `-DREAL=float` (the
+`real` type of `kernels.cu`); the engine runs on a view of the device
+(`Gpu::real32`: the same context and stream, `real_bytes` 4, buffers of
+reals as `CudaSlice<f64>` of half the length) and the evaluators hand
+out the device itself, for the buffers of doubles of the objective's
+terms and of L-BFGS.
+
+Kept in double, and why:
+
+- the coefficient sums (`coef_partial` reads float operands and forms
+  the products and the per-chunk tree sums in double, the chunks are
+  added in double on the host), so the statistics carry the error of the
+  stored fields only, not of the 10^5 to 10^7-term sums;
+- the loss, its cotangent on the coefficients (`coef_reverse` evaluates
+  the contributions in double and rounds once per target), the
+  objective's terms (level power, marginal, kurtosis, kappa) and L-BFGS
+  with its state, whether on the device or the host: the map the
+  optimiser moves stays double, `load_device` rounds it to float for the
+  engine and `take_map` gives the doubles back, and the gradient is
+  widened to double at the engine's output;
+- the geometry: the DIA coefficients are computed in double and rounded
+  once when packed (a refresh of a stripped geometry goes through the
+  dense doubles again, so kept and refreshed coefficients agree); the
+  bound stencils of the coarse levels keep double weights and sums;
+- the decimation rows (double values, float fields, double sums) and the
+  element-wise moduli and their VJPs (double arithmetic, float storage).
+
+The DIA convolution sums (`dia_fwd`, `dia_adj_u`, `dia_adj_gather`: at
+most ~44 diagonals times 8 products) run in float, which is where the
+time goes. Halo and ghost exchanges with several ranks go through the
+host in doubles. The CPU engine has no float path.
+
+Measured differences from the double engine (§3): statistics <= 4.3e-7
+relative to the largest value of their family (S3; 2.4e-6 for the mean
+of a fixture with a shared resolution), gradient <= 8.8e-6 relative to
+its largest value; a synthesis at nside 64 (400 iterations) ends at the
+same residuals in ergodic sigma as the double one (§5.5).
+
 ### 2.7 Memory per rank
 
 **One engine per rank.** A `GpuEngine` evaluates any plan and batch on
@@ -354,6 +448,9 @@ All tests run on both devices above with identical results.
 | `lbfgs` (`stl-gpu --lib`): device L-BFGS vector operations vs `stl_core::lbfgs::Host` (lengths 0 to 3 x 65 536 + 11, around the reduction grid); a 196 613-variable ill-conditioned quadratic, 60 iterations (A100) | element-wise results identical to the bit, reductions <= 1e-14 relative and identical from call to call; 68 evaluations, losses <= 3.1e-14 from the host L-BFGS, runs identical to the bit |
 | `synthesis` `device_lbfgs_trajectory`: WebSky kappa nside 64, 20 iterations, L-BFGS on the device vs on the host on the same device objective, `STL_RANKS` 1 and 3 (A100) | 25 / 25 losses at STL-Dev's printed precision; <= 1.1e-11 relative from the host L-BFGS, iterates <= 1.4e-12; two device runs identical to the bit |
 | `stl-cli` `device_objective_matches_host_terms` with the map and gradient on the device (`loss_and_grad_device`) | identical to the bit to the host-map path, 1 and 3 ranks |
+| `stl-gpu` `stats`, `multirank` and the `stl-cli` device tests with the coefficient lists kept, the DIA index tables and the two-pass adjoint (A100) | all pass; with `STL_DIA_LANES=1` the losses of 15 L-BFGS iterations (nside 64, 3 members) identical to the bit to the former kernels, and the two-pass adjoint identical to the single gather |
+| `stats` `float_fields_match_double`: `--precision f32` vs f64, the 8 fixtures, both geometry forms (A100) | statistics relative to their family's largest value: mean <= 2.4e-6, var <= 2.1e-9, S1 <= 3.7e-9, S2 <= 8.1e-9, S3 <= 4.3e-7, S4 <= 3.4e-8; level-0 gradient <= 8.8e-6 of its largest value |
+| `multirank` `float_fields_on_several_ranks`: f32 on 1, 2, 4 thread ranks sharing the device, the 8 fixtures (A100) | statistics <= 2.1e-9 and gradients <= 9.3e-6 of their largest value from the fixtures; 2 and 4 ranks <= 1.7e-7 from one rank |
 | `STL_CHECK_GPU=1 tools/mpi_check.sh 2 3` on garoupe (one T4 per rank, `mpirun`) | every fixture with 1, 2, 3 ranks: within tolerance, <= 6.7e-16 from one rank |
 
 ## 4. Building and running
@@ -378,6 +475,8 @@ fields kept between the sweeps or recomputed per block, default
 `STL_GPU_FIELDS` else `auto`, §2.7), `--gpu-terms device|host` (the
 objective's terms on the device, the default, or on the host, §2.6b),
 `--lbfgs auto|device|host` (where L-BFGS keeps its vectors, §2.6c),
+`--precision f64|f32` (the engine's fields, §2.6e), `STL_GPU_POOL_KEEP`,
+`STL_DIA_TABLES`, `STL_DIA_ADJ`, `STL_DIA_U_MB`, `STL_DIA_LANES` (§2.6d),
 `--gpu-cache auto|full|transposition|none`, `STL_GPU_CACHE_MB` (cache
 budget), `--geometry-cache auto|device|host|off`, `STL_HOST_CACHE_MB`, `STL_GPU_THREADS` (host threads of the setup per rank),
 `STL_GPU_DEVICE`, `STL_GPU_SYNC=1` (synchronise after every kernel, to
@@ -756,6 +855,49 @@ the same losses to the bit. For reference, the same host run at nside
 256 took 79.7 s (49.9 s of L-BFGS) in an earlier job: the host L-BFGS
 also depends on the load of the node's CPUs, the device one does not.
 
+### 5.5 Device utilisation and `--precision f32`
+
+hpc, one A100-SXM4-80GB, `STL_THREADS=8`: CosmoGrid density shell 10
+(`z = 0.147`, the healpix-test-estel batch benchmark), `stl-synth --gpu
+--weights ergodic --ensemble B`, L = 4, 30 L-BFGS iterations (36 or 37
+evaluations), L-BFGS on the device; milliseconds per evaluation divided
+by B. `main` is the engine before §2.6d (commit bf43fa3).
+
+| nside | B | `main` | f64 | f32 | f64 / `main` | f32 / `main` |
+|---|---|---|---|---|---|---|
+| 64 | 1 | 8.89 | 8.06 | 7.84 | 1.10 x | 1.13 x |
+| 64 | 10 | 4.56 | 2.25 | 1.81 | 2.0 x | 2.5 x |
+| 64 | 100 | 4.52 | 1.83 | 1.36 | 2.5 x | 3.3 x |
+| 128 | 1 | 22.16 | 15.41 | 12.78 | 1.44 x | 1.73 x |
+| 128 | 10 | 16.57 | 8.03 | 5.68 | 2.1 x | 2.9 x |
+| 128 | 100 | 16.48 | 6.98 | 5.20 | 2.4 x | 3.2 x |
+
+nsys (10 iterations): kernel time over wall time went from 41-49 % with
+B = 100 (`main`) to 83-91 % (f64) and 78-89 % (f32); `cuMemAllocAsync`
+from 1.6 to 0.05 s at nside 64 (12 evaluations of 100 maps) and from 6.6
+to 0.17 s at nside 128. Per evaluation of 100 maps at nside 128 the
+kernels are now, in f64 / f32 (ms): `dia_fwd` 172 / 96, the two adjoint
+passes 224 / 168 (`dia_adj` was 388 in `main`), `coef_reverse` 97 / 93,
+`coef_partial` 68 / 54, the decimations 20 / 17; the coefficient kernels
+read their operands in float but compute in double, so they gain little.
+With one map the device is still idle a quarter to a third of the time
+(about 160 to 240 launches and 60 to 70 synchronisations per evaluation,
+kernels of tens of microseconds): CUDA graphs or fused small kernels
+would be the next step there; with 10 or more maps per device the
+batch is the cheaper way to fill it.
+
+The index tables alone (before the pool and the two passes) changed
+little: `dia_fwd` and `dia_adj` are bound by memory traffic, not by the
+pixel arithmetic. For reference, ESTEL 1.0.0 (float32, PyTorch) on the
+same device and maps: 81 and 214 ms per map with one map, 6.2 and 25 ms
+per map with 100 (healpix-test-estel batch benchmark).
+
+A synthesis at nside 64 (one map, 400 iterations, ergodic weights) in
+f64 and f32: 417 and 419 evaluations, final loss 0.1246 and 0.1218, mean
+residuals per family in ergodic sigma S1 0.42 / 0.37, S2 0.28 / 0.24, S3
+0.50 / 0.53, S4 0.33 / 0.33: the float run is a synthesis of the same
+quality (the trajectories part at rounding level, as between devices).
+
 ## 6. Limitations and next steps
 
 - **FP64 throughput.** On the T4 the stencil kernel (interpolation of
@@ -781,9 +923,10 @@ also depends on the load of the node's CPUs, the device one does not.
   device when its state fits (§2.6c, §5.4); at nside 2048 x 10 its
   history (2 x 10 x 4 GB) does not fit next to the fields and it stays on
   the host threads (`auto`), where its two-loop recursion reads the
-  history twice per iteration. The engine's own host work (contribution lists of the coefficient
-  cotangents per block, partial sums brought back per block) and its
-  synchronisation at the end of every phase are the next.
+  history twice per iteration. The contribution lists of the
+  coefficient cotangents are now built once (§2.6d); the partial sums
+  brought back per block, the synchronisation at the end of every phase
+  and, with one map, the launch overheads (CUDA graphs) are the next.
 - **Exchanges** copy whole level fields between device and host (MPI is
   not CUDA-aware on garoupe): packing only the halo cells on the device
   would cut the transfers by the halo fraction. At nside 2048 x 5 over

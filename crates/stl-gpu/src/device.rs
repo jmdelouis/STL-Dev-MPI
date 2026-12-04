@@ -13,7 +13,11 @@ use std::sync::Arc;
 
 const SOURCE: &str = concat!(include_str!("kernels.cu"), include_str!("harmonic.cu"), include_str!("planar.cu"), include_str!("disc.cu"), include_str!("nn.cu"), include_str!("lbfgs.cu"));
 
-const KERNELS: [&str; 117] = [
+const KERNELS: [&str; 123] = [
+    "dia_adj_u",
+    "dia_adj_gather",
+    "to_real",
+    "from_real",
     "disc_terms",
     "disc_terms_rev",
     "ring_thetas",
@@ -46,6 +50,8 @@ const KERNELS: [&str; 117] = [
     "pack_rows",
     "unpack_rows",
     "coef_partial",
+    "dia_cellpos",
+    "dia_adjlist",
     "coef_reverse",
     "kappa_pchip",
     "quad_mean",
@@ -136,16 +142,22 @@ const KERNELS: [&str; 117] = [
 /// Compiles the kernels to a native binary for the device (`sm_XY`): a
 /// cubin loads on any driver of the toolkit's major version, where PTX
 /// would require a driver at least as recent as NVRTC.
-fn compile(major: i32, minor: i32) -> Result<Ptx, String> {
+///
+/// `real32`: the fields of the HEALPix engine in `float` (`-DREAL=float`,
+/// `kernels.cu`); every other kernel is the same as in the double module.
+fn compile(major: i32, minor: i32, real32: bool) -> Result<Ptx, String> {
     let src = CString::new(SOURCE).unwrap();
     let prog = nvrtc_result::create_program(&src, None).map_err(|e| format!("NVRTC: {e:?}"))?;
-    let options = [
+    let mut options = vec![
         format!("--gpu-architecture=sm_{major}{minor}"),
         "--fmad=false".into(),
         "--prec-div=true".into(),
         "--prec-sqrt=true".into(),
         "--ftz=false".into(),
     ];
+    if real32 {
+        options.push("-DREAL=float".into());
+    }
     unsafe {
         if let Err(e) = nvrtc_result::compile_program(prog, &options) {
             let log = nvrtc_result::get_program_log(prog).unwrap_or_default();
@@ -158,6 +170,36 @@ fn compile(major: i32, minor: i32) -> Result<Ptx, String> {
         nvrtc_sys::nvrtcGetCUBIN(prog, buf.as_mut_ptr() as *mut c_char).result().map_err(|e| format!("NVRTC: {e:?}"))?;
         nvrtc_result::destroy_program(prog).map_err(|e| format!("NVRTC: {e:?}"))?;
         Ok(Ptx::from_binary(buf))
+    }
+}
+
+/// The device's default stream-ordered memory pool.
+fn default_pool(ctx: &CudaContext) -> Option<sys::CUmemoryPool> {
+    ctx.bind_to_thread().ok()?;
+    let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
+    unsafe { sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()) }.result().ok()?;
+    Some(pool)
+}
+
+/// Keeps freed device memory in the stream-ordered pool instead of handing
+/// it back to the device at every synchronisation (release threshold at its
+/// maximum; `STL_GPU_POOL_KEEP=0`: the driver's default, 0): the buffers of
+/// a sweep are then reallocated from the pool, without mapping memory again
+/// (measured: cuMemAllocAsync took a third of an evaluation of 100 maps at
+/// nside 128 on an A100 before).
+fn keep_pool(ctx: &CudaContext) {
+    if std::env::var("STL_GPU_POOL_KEEP").is_ok_and(|v| v == "0") {
+        return;
+    }
+    if let Some(pool) = default_pool(ctx) {
+        let mut threshold = u64::MAX;
+        unsafe {
+            let _ = sys::cuMemPoolSetAttribute(
+                pool,
+                sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                &mut threshold as *mut u64 as *mut c_void,
+            );
+        }
     }
 }
 
@@ -230,6 +272,12 @@ pub struct Gpu {
     pub name: String,
     /// Synchronise after every launch (`STL_GPU_SYNC` set): errors name their kernel.
     debug: bool,
+    /// Bytes of a `real` of the engine kernels: 8, or 4 in the view of
+    /// [`real32`](Self::real32).  Buffers of reals are `CudaSlice<f64>` of
+    /// [`rlen`](Self::rlen) elements (two floats per element when 4).
+    pub real_bytes: usize,
+    /// The `float` view of this device, compiled at the first request.
+    view32: std::sync::OnceLock<Arc<Gpu>>,
 }
 
 impl Gpu {
@@ -245,15 +293,106 @@ impl Gpu {
         // A single stream per rank: no cross-stream event bookkeeping.
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream().map_err(err)?;
+        keep_pool(&ctx);
         let (major, minor) = ctx.compute_capability().map_err(err)?;
-        let module = ctx.load_module(compile(major, minor)?).map_err(err)?;
+        let module = ctx.load_module(compile(major, minor, false)?).map_err(err)?;
         let mut funcs = HashMap::new();
         for name in KERNELS {
             funcs.insert(name, module.load_function(name).map_err(err)?);
         }
         let name = ctx.name().unwrap_or_default();
         let debug = std::env::var_os("STL_GPU_SYNC").is_some();
-        Ok(Gpu { ctx, stream, _module: module, funcs, name, debug })
+        Ok(Gpu { ctx, stream, _module: module, funcs, name, debug, real_bytes: 8, view32: std::sync::OnceLock::new() })
+    }
+
+    /// The same device and stream with the engine kernels compiled for
+    /// `float` fields (`real_bytes` 4); compiled once, then shared.
+    pub fn real32(&self) -> Result<Arc<Gpu>, String> {
+        if self.real_bytes == 4 {
+            return Err("already the float view".into());
+        }
+        if let Some(v) = self.view32.get() {
+            return Ok(v.clone());
+        }
+        let err = |e: cudarc::driver::DriverError| format!("CUDA device {}: {e:?}", self.ordinal());
+        let (major, minor) = self.ctx.compute_capability().map_err(err)?;
+        let module = self.ctx.load_module(compile(major, minor, true)?).map_err(err)?;
+        let mut funcs = HashMap::new();
+        for name in KERNELS {
+            funcs.insert(name, module.load_function(name).map_err(err)?);
+        }
+        let view = Arc::new(Gpu {
+            ctx: self.ctx.clone(),
+            stream: self.stream.clone(),
+            _module: module,
+            funcs,
+            name: self.name.clone(),
+            debug: self.debug,
+            real_bytes: 4,
+            view32: std::sync::OnceLock::new(),
+        });
+        Ok(self.view32.get_or_init(|| view).clone())
+    }
+
+    /// Elements of a `CudaSlice<f64>` holding `n` reals.
+    pub fn rlen(&self, n: usize) -> usize {
+        (n * self.real_bytes).div_ceil(8)
+    }
+
+    /// A zero-filled buffer of `n` reals.
+    pub fn rzeros(&self, n: usize) -> CudaSlice<f64> {
+        self.zeros::<f64>(self.rlen(n))
+    }
+
+    /// `n` doubles of `x` as a new buffer of reals (a copy when reals are doubles).
+    pub fn to_real(&self, x: &CudaSlice<f64>, n: usize) -> CudaSlice<f64> {
+        let out = self.rzeros(n);
+        self.launch1("to_real", n, &[self.a(x), n.into(), self.a(&out)]);
+        out
+    }
+
+    /// `n` reals of `x` as a new buffer of doubles.
+    pub fn from_real(&self, x: &CudaSlice<f64>, n: usize) -> CudaSlice<f64> {
+        let out = self.zeros::<f64>(n);
+        self.launch1("from_real", n, &[self.a(x), n.into(), self.a(&out)]);
+        out
+    }
+
+    /// The `n` reals of `s` on the host, as doubles; synchronises.
+    pub fn download_real(&self, s: &CudaSlice<f64>, n: usize) -> Vec<f64> {
+        let raw = self.download(s);
+        if self.real_bytes == 8 {
+            return raw;
+        }
+        raw.iter().flat_map(|v| {
+            let b = v.to_bits();
+            [f32::from_bits(b as u32) as f64, f32::from_bits((b >> 32) as u32) as f64]
+        }).take(n).collect()
+    }
+
+    /// Host doubles `v` as the reals of the existing buffer `s`.
+    pub fn copy_in_real(&self, v: &[f64], s: &mut CudaSlice<f64>) {
+        if self.real_bytes == 8 {
+            return self.copy_in(v, s);
+        }
+        let raw: Vec<f64> = v
+            .chunks(2)
+            .map(|c| {
+                let lo = (c[0] as f32).to_bits() as u64;
+                let hi = c.get(1).map_or(0, |x| (*x as f32).to_bits() as u64);
+                f64::from_bits(lo | (hi << 32))
+            })
+            .collect();
+        self.copy_in(&raw, s);
+    }
+
+    /// Host doubles `v` as a new buffer of reals.
+    pub fn upload_real(&self, v: &[f64]) -> CudaSlice<f64> {
+        let mut s = self.rzeros(v.len());
+        if !v.is_empty() {
+            self.copy_in_real(v, &mut s);
+        }
+        s
     }
 
     /// Device for the rank: `STL_GPU_DEVICE` if set, else the local rank
@@ -280,10 +419,23 @@ impl Gpu {
         self.ctx.ordinal()
     }
 
-    /// Free and total device memory, bytes.
+    /// Free and total device memory, bytes; the memory the stream-ordered
+    /// pool keeps without a buffer in it counts as free (allocations reuse it).
     pub fn memory(&self) -> (usize, usize) {
         self.ctx.bind_to_thread().unwrap();
-        self.ctx.mem_get_info().unwrap()
+        let (free, total) = self.ctx.mem_get_info().unwrap();
+        let attr = |a: sys::CUmemPool_attribute, pool: sys::CUmemoryPool| {
+            let mut v: u64 = 0;
+            unsafe { sys::cuMemPoolGetAttribute(pool, a, &mut v as *mut u64 as *mut c_void) }.result().ok().map(|_| v as usize)
+        };
+        let slack = default_pool(&self.ctx)
+            .and_then(|pool| {
+                let reserved = attr(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, pool)?;
+                let used = attr(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT, pool)?;
+                Some(reserved.saturating_sub(used))
+            })
+            .unwrap_or(0);
+        ((free + slack).min(total), total)
     }
 
     /// A new device buffer holding `v` (a null buffer if `v` is empty).

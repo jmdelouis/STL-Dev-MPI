@@ -355,3 +355,56 @@ fn shared_engine_matches_separate_engines() {
     }
     assert!(*gk == gf, "gradient of the plan without moduli differs from the full plan's");
 }
+
+/// Fields in float (`real32`, `--precision f32`) against doubles, both
+/// geometries: the statistics of every family relative to the family's
+/// largest value, and the level-0 gradient relative to its largest value,
+/// recorded per case; the coefficient sums and the cotangents stay double,
+/// so the errors are those of float storage and convolution sums (~1e-7 to
+/// 1e-6).
+#[test]
+fn float_fields_match_double() {
+    let Some(gpu) = gpu() else { return };
+    let mut worst = std::collections::BTreeMap::<&'static str, f64>::new();
+    for conv in CONVS {
+        for case in cases("stats", "stats") {
+            let s = setup(&case);
+            let x = case.f64("map0");
+            let g = complex(&case, "gradient");
+            let run = |real32: bool| {
+                let part = Partition::serial(&s.geo, s.cfg.levels());
+                let opts = GpuOptions { block_rows: 1500, conv, real32, ..Default::default() };
+                let mut e = GpuEngine::new(gpu.clone(), &s.geo, &s.cfg, part, s.batch, s.channels, &opts);
+                assert_eq!(e.real_bytes(), if real32 { 4 } else { 8 });
+                e.load(&Serial, &x);
+                let (v, var) = e.forward(&Serial, &s.plan, true);
+                let mg = e.reverse(&Serial, &s.plan, &g);
+                let g0 = e.analysis_vjp(&Serial, mg);
+                let n = x.len();
+                (v, var, e.gpu.download_real(&g0, n))
+            };
+            let (a, b) = (run(false), run(true));
+            let np = s.plan.len();
+            let mut line = String::new();
+            for fam in Family::ALL {
+                let idx: Vec<usize> = (0..a.0.len()).filter(|&k| s.plan[k % np].family == fam).collect();
+                if idx.is_empty() {
+                    continue;
+                }
+                let scale = idx.iter().fold(0f64, |m, &k| m.max(a.0[k].norm()));
+                let err = idx.iter().fold(0f64, |m, &k| m.max((a.0[k] - b.0[k]).norm())) / scale.max(1e-300);
+                let w = worst.entry(fam.name()).or_default();
+                *w = w.max(err);
+                line += &format!(" {} {err:.1e}", fam.name());
+                assert!(err <= 2e-5, "{} ({}): {} statistics {err:e} relative", case.name(), conv.name(), fam.name());
+            }
+            let gs = a.2.iter().fold(0f64, |m, v| m.max(v.abs()));
+            let ge = max_abs_diff(&a.2, &b.2) / gs;
+            let w = worst.entry("gradient").or_default();
+            *w = w.max(ge);
+            eprintln!("{} ({}): f32 vs f64:{line}, gradient {ge:.1e}", case.name(), conv.name());
+            assert!(ge <= 2e-5, "{} ({}): gradient {ge:e} relative", case.name(), conv.name());
+        }
+    }
+    eprintln!("worst f32 vs f64 relative errors: {worst:?}");
+}

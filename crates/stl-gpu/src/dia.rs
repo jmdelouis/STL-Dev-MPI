@@ -35,6 +35,20 @@ use stl_core::stencil::{local_kernel_grid, Gauge};
 const RC: usize = 4;
 const GB: usize = 4;
 
+/// Whether the DIA kernels read through the index tables of the geometry
+/// (`STL_DIA_TABLES`, default 1; 0: the pixel arithmetic and searches at
+/// every application, as before).
+pub fn tables() -> bool {
+    std::env::var("STL_DIA_TABLES").map_or(true, |v| v != "0")
+}
+
+/// Whether the adjoint runs in two passes through the tables (`dia_adj_u`,
+/// `dia_adj_gather`; `STL_DIA_ADJ=gather`: the single gather `dia_adj`).
+/// The same sums in the same order.
+pub fn two_pass() -> bool {
+    std::env::var("STL_DIA_ADJ").map_or(true, |v| v != "gather")
+}
+
 /// Lanes per cell of the adjoint (`STL_DIA_LANES`, a power of two <= 32).
 pub fn lanes() -> usize {
     let l = std::env::var("STL_DIA_LANES").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
@@ -117,6 +131,11 @@ pub struct DiaGeometry {
     own: OwnRows,
     /// Nonzero reads off the diagonals at the last build (must be 0).
     pub misses: u32,
+    /// Index tables (`STL_DIA_TABLES`): `[S, K]` grid position of every
+    /// used diagonal of a row (`dia_cellpos`), and per reached cell the
+    /// offsets `[n_dest + 1]` and entries of the rows gathering it
+    /// (`dia_adjlist`).
+    pub tables: Option<(CudaSlice<i32>, CudaSlice<u32>, CudaSlice<u64>)>,
 }
 
 /// Packed coefficients of the `k` rows, with their masks and slot count
@@ -143,6 +162,8 @@ fn coefficients(
     let n_rings = 4 * s.nside as usize;
     let thetas = gpu.zeros::<f64>(n_rings);
     gpu.launch1("ring_thetas", n_rings, &[s.nside.into(), gpu.a(&thetas)]);
+    // Float coefficients are packed from the dense doubles, refreshes too.
+    let (packed, packed_dense) = if gpu.real_bytes != 8 { (None, packed) } else { (packed, None) };
     let out = gpu.zeros::<f64>(packed.map_or(diag.d, |p| p.1) * s.g * 2 * k);
     let mask = gpu.zeros::<u32>(if packed.is_some() { 0 } else { 3 * k });
     let errors = gpu.zeros::<u32>(1);
@@ -184,12 +205,20 @@ fn coefficients(
         lap("DIA packed coefficients");
         return (out, None, misses);
     }
+    if let Some((pmask, n_slots)) = packed_dense {
+        // Float coefficients: packed from the dense doubles with the masks
+        // of the previous build (the same values as that build).
+        let coef = gpu.rzeros(n_slots * k * s.g * 2);
+        gpu.launch1("dia_pack", k, &[gpu.a(&out), k.into(), (s.g as i32).into(), (diag.d as i32).into(), gpu.a(pmask), gpu.a(&coef)]);
+        lap("DIA packed (float)");
+        return (coef, None, misses);
+    }
     let dense = out;
     lap("DIA dense coefficients");
     let slots = gpu.zeros::<u32>(1);
     gpu.launch1("dia_slots", k, &[gpu.a(&mask), k.into(), gpu.a(&slots)]);
     let n_slots = gpu.download(&slots)[0] as usize;
-    let coef = gpu.zeros::<f64>(n_slots * k * s.g * 2);
+    let coef = gpu.rzeros(n_slots * k * s.g * 2);
     gpu.launch1(
         "dia_pack",
         k,
@@ -252,6 +281,68 @@ impl DiaGeometry {
         crate::geometry::lapper(gpu)("DIA cells reached");
         let (coef, mask, misses) = coefficients(gpu, grid, rows, k, s, diag, ker, None);
         let (mask, slots) = mask.unwrap();
+        let tables = tables().then(|| {
+            let cellpos = gpu.zeros::<i32>(slots * k);
+            gpu.launch1(
+                "dia_cellpos",
+                k,
+                &[
+                    gpu.a(&mask),
+                    k.into(),
+                    gpu.a(&diag.offsets),
+                    gpu.a(rows),
+                    s.nside.into(),
+                    (order as i32).into(),
+                    gpu.a(&grid.ids),
+                    Arg::I64(grid.n as i64),
+                    Arg::I64(grid.own.0),
+                    Arg::I64(grid.own.1),
+                    Arg::I64(grid.own.2),
+                    gpu.a(&cellpos),
+                ],
+            );
+            let n_dest = total as usize;
+            let list = |counts: Arg, offsets: Arg, entries: Arg| {
+                gpu.launch1(
+                    "dia_adjlist",
+                    n_dest,
+                    &[
+                        gpu.a(&dest),
+                        n_dest.into(),
+                        gpu.a(&grid.ids),
+                        gpu.a(&mask),
+                        k.into(),
+                        gpu.a(&diag.index),
+                        (diag.w as i32).into(),
+                        gpu.a(rows),
+                        Arg::I64(own.start),
+                        Arg::I64(own.len),
+                        Arg::I64(own.f0),
+                        s.nside.into(),
+                        (order as i32).into(),
+                        counts,
+                        offsets,
+                        entries,
+                    ],
+                );
+            };
+            let counts = gpu.zeros::<u32>(n_dest.max(1));
+            list(gpu.a(&counts), NULL, NULL);
+            let counts = gpu.download(&counts);
+            let mut offsets = Vec::with_capacity(n_dest + 1);
+            let mut acc = 0u64;
+            for &c in counts.iter().take(n_dest) {
+                offsets.push(acc as u32);
+                acc += c as u64;
+            }
+            offsets.push(acc as u32);
+            assert!(acc < u32::MAX as u64, "DIA adjoint lists beyond 2^32 entries");
+            let offsets = gpu.upload(&offsets);
+            let entries = gpu.zeros::<u64>((acc as usize).max(1));
+            list(NULL, gpu.a(&offsets), gpu.a(&entries));
+            crate::geometry::lapper(gpu)("DIA index tables");
+            (cellpos, offsets, entries)
+        });
         DiaGeometry {
             k,
             g: s.g,
@@ -266,6 +357,7 @@ impl DiaGeometry {
             dest,
             own,
             misses,
+            tables,
         }
     }
 
@@ -296,11 +388,13 @@ impl DiaGeometry {
 
     /// Bytes once stripped (masks and cells reached).
     pub fn stripped_bytes(&self) -> usize {
-        self.mask.len() * 4 + self.n_dest * 4
+        let tables = self.tables.as_ref().map_or(0, |(c, o, e)| c.len() * 4 + o.len() * 4 + e.len() * 8);
+        self.mask.len() * 4 + self.n_dest * 4 + tables
     }
 
-    /// Bytes per row once stripped: the mask and about one reached cell.
-    pub const STRIPPED_BYTES_PER_ROW: usize = 16;
+    /// Bytes per row once stripped: the mask and about one reached cell,
+    /// and with the index tables 12 bytes per used diagonal (at most 58).
+    pub const STRIPPED_BYTES_PER_ROW: usize = 16 + 12 * 58;
 
     /// Bytes per row of the dense coefficients of a first build (`G`
     /// gauges, `D` diagonals).
@@ -316,8 +410,8 @@ impl DiaGeometry {
 
     /// The coefficients on all diagonals, `[D, K, G, 2]` (host, for tests).
     pub fn dense(&self, gpu: &Gpu) -> Vec<f64> {
-        let (packed, mask) = (gpu.download(self.coef.as_ref().expect("stripped geometry")), gpu.download(&self.mask));
         let row = self.g * 2;
+        let (packed, mask) = (gpu.download_real(self.coef.as_ref().expect("stripped geometry"), self.slots * self.k * row), gpu.download(&self.mask));
         let mut out = vec![0f64; self.d * self.k * row];
         for k in 0..self.k {
             let mut s = 0;
@@ -399,6 +493,7 @@ impl DiaGeometry {
                 opos,
                 out_stride.into(),
                 out,
+                self.tables.as_ref().map_or(NULL, |t| gpu.a(&t.0)),
             ],
         );
     }
@@ -424,9 +519,58 @@ impl DiaGeometry {
         accumulate: bool,
     ) {
         let rg2 = rows_in * self.g * 2;
-        let gt = gpu.zeros::<f64>(n * rg2);
+        let gt = gpu.rzeros(n * rg2);
         gpu.launch1("dia_gin_t", n * rg2, &[gin, gin_stride.into(), (rg2 as i32).into(), n.into(), gpu.a(&gt)]);
         let lpc = lanes();
+        if let (Some((_, aoff, aent)), true) = (&self.tables, two_pass() && self.g <= 8) {
+            // The two passes, by chunks of input rows within the budget of u.
+            let coef = self.coef.as_ref().expect("stripped geometry");
+            let budget = std::env::var("STL_DIA_U_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024) << 20;
+            let per_row = (self.slots * n * gpu.real_bytes).max(1);
+            let chunk = (budget / per_row).max(RC).min(rows_in);
+            let u = gpu.rzeros(self.slots * n * chunk);
+            for r_lo in (0..rows_in).step_by(chunk) {
+                let r_cnt = (rows_in - r_lo).min(chunk);
+                gpu.launch1(
+                    "dia_adj_u",
+                    n * r_cnt,
+                    &[
+                        gpu.a(coef),
+                        gpu.a(&self.mask),
+                        (self.g as i32).into(),
+                        self.k.into(),
+                        gpu.a(&gt),
+                        (rows_in as i32).into(),
+                        row0.into(),
+                        n.into(),
+                        (r_lo as i32).into(),
+                        (r_cnt as i32).into(),
+                        gpu.a(&u),
+                    ],
+                );
+                gpu.launch1(
+                    "dia_adj_gather",
+                    lpc * self.n_dest * r_cnt.div_ceil(RC),
+                    &[
+                        gpu.a(&self.dest),
+                        self.n_dest.into(),
+                        gpu.a(aoff),
+                        gpu.a(aent),
+                        gpu.a(&u),
+                        row0.into(),
+                        n.into(),
+                        (r_lo as i32).into(),
+                        (r_cnt as i32).into(),
+                        dmap,
+                        out,
+                        out_stride.into(),
+                        (accumulate as i32).into(),
+                        (lpc as i32).into(),
+                    ],
+                );
+            }
+            return;
+        }
         gpu.launch1(
             "dia_adj",
             lpc * self.n_dest * rows_in.div_ceil(RC),
@@ -455,6 +599,8 @@ impl DiaGeometry {
                 out_stride.into(),
                 (accumulate as i32).into(),
                 (lpc as i32).into(),
+                self.tables.as_ref().map_or(NULL, |t| gpu.a(&t.1)),
+                self.tables.as_ref().map_or(NULL, |t| gpu.a(&t.2)),
             ],
         );
     }

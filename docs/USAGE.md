@@ -280,6 +280,7 @@ mpirun -np 192 --map-by core --bind-to core stl-synth --target T_gauss_up.npy --
 | `--marginal-tail K` | 100 | ranks at each end of that term |
 | `--niter N` | 50 | L-BFGS iterations (strong Wolfe line search, as `torch.optim.LBFGS`) |
 | `--history-size N` | 10 | L-BFGS history |
+| `--precision P` | `f64` | with `--gpu`: `f64`, or `f32` for the device engine's fields (maps, wavelet fields, moduli, their cotangents, DIA coefficients) in float; the coefficient sums, the loss, the gradient handed to L-BFGS and L-BFGS stay double; 1.2 to 1.4 x faster than f64 with 10 to 100 maps per A100, statistics within ~1e-6 of f64 (docs/gpu.md §2.6e, §5.5) |
 | `--lbfgs W` | `auto` | where L-BFGS keeps its vectors (variable, gradients, history, direction): `device` (with `--gpu`: no map crosses between host and device in an iteration), `host`, or `auto` (device with `--gpu` when its `2 history + 12` maps take at most a quarter of the free device memory and no `--precondition` is given; docs/gpu.md §2.6c) |
 | `--precondition P` | `none` | initial inverse Hessian of L-BFGS on the Haar bands of the map: `bands:G` (factors `4^(G j)`), `power` (target's band energies) or `auto` (per-band curvature); none of them beats `none` from white noise (docs/geometry_cache_preconditioner.md) |
 | `--block-pixels N` | 16384 | block size per level: smaller blocks need less memory and run a little slower |
